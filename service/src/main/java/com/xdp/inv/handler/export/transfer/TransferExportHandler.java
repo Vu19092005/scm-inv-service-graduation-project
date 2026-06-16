@@ -1,0 +1,184 @@
+package com.xdp.inv.handler.export.transfer;
+
+import com.xdp.inv.handler.export.AbstractExportHandler;
+import com.xdp.inv.handler.export.ExportResponse;
+import com.xdp.inv.model.InvHeader;
+import com.xdp.inv.repository.InvHeaderRepo;
+import com.xdp.inv.repository.InvTransactionRepo;
+import com.xdp.inv.repository.custom.LotTransactionCustomRepo;
+import com.xdp.lib.dto.RequestContext;
+import com.xdp.scm_inv.sdk.utils.StringUtils;
+import com.xdp.md.sdk.dto.UnitInfo;
+import com.xdp.scm_inv.sdk.dto.*;
+import com.xdp.scm_inv.sdk.utils.*;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.ObjectUtils;
+import org.springframework.stereotype.Component;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.stream.Collectors;
+
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class TransferExportHandler extends AbstractExportHandler<InvHeaderDTO, LotTransactionDTO> {
+
+    final InvHeaderRepo invHeaderRepo;
+
+    final LotTransactionCustomRepo lotTransactionCustomRepo;
+
+    @Override
+    public ApplicationConstants.BusinessType getType() {
+        return ApplicationConstants.BusinessType.TRN;
+    }
+
+    @Override
+    public ApplicationConstants.TemplateType getTemplate() {
+        return ApplicationConstants.TemplateType.TRN;
+    }
+
+    @Override
+    protected Long getHeaderId(InvHeaderDTO header) {
+        return header.getId();
+    }
+
+    @Override
+    protected Long getSiteId(InvHeaderDTO header) {
+        return header.getSiteId();
+    }
+
+    @Override
+    protected Instant getTransDate(InvHeaderDTO header) {
+        return header.getTransDate();
+    }
+
+    @Override
+    protected Instant getDocumentDate(InvHeaderDTO header) {
+        return header.getDocumentDate();
+    }
+
+    @Override
+    protected String getEntityName() {
+        return StringUtils.toEntityName(InvHeader.class);
+    }
+
+    @Override
+    protected String getRootType() {
+        return ApplicationConstants.WorkflowRootType.TRN.name();
+    }
+
+    @Override
+    protected List<InvHeaderDTO> getHeaders(RequestContext context, Set<Long> ids) {
+        // Lay du lieu Giao dich
+        Map<Long, List<LotTransactionDTO>> transactionByHeaderId = lotTransactionCustomRepo
+                .getListBy(context, ids, ApplicationConstants.LotAction.TRANSFER.name(), Set.of(-1L))
+                .stream()
+                .collect(Collectors.groupingBy(LotTransactionDTO::getInvHeaderId));
+
+        return invHeaderRepo.getByIds(context.getCompanyId(), ids)
+                .peek(header -> header.setLotTransactionDTOs(transactionByHeaderId.getOrDefault(header.getId(), Collections.emptyList())))
+                .collect(Collectors.toList());
+    }
+
+    @Override
+    protected List<LotTransactionDTO> getTransactions(InvHeaderDTO header) {
+        return header.getLotTransactionDTOs();
+    }
+
+    @Override
+    protected void collectAllId(IdCollector idCollector, InvHeaderDTO header) {
+        if (ObjectUtils.isNotEmpty(header.getToSiteId())) {
+            idCollector.addSiteId(header.getToSiteId());
+        }
+    }
+
+    @Override
+    protected void collectAllId(IdCollector idCollector, LotTransactionDTO transaction) {
+        if (ObjectUtils.isNotEmpty(transaction.getLocationId())) {
+            idCollector.addWarehouseId(transaction.getLocationId());
+        }
+        LotTransactionTransferDTO transferDTO = transaction.getLotTransactionTransferDTO();
+        if (ObjectUtils.isNotEmpty(transferDTO)) {
+            if (ObjectUtils.isNotEmpty(transferDTO.getWarehouseId())) {
+                idCollector.addWarehouseId(transferDTO.getWarehouseId());
+            }
+            if (ObjectUtils.isNotEmpty(transferDTO.getLocationId())) {
+                idCollector.addWarehouseId(transferDTO.getLocationId());
+            }
+        }
+    }
+
+    @Override
+    protected void bindInfoBusinessHeader(RequestContext context, Map<String, Object> data, InvHeaderDTO header, ExportResponse<InvHeaderDTO> response) {
+        // Lay du lieu Site
+        SiteDTO toSiteDTO = safeGet(response.getSiteDTOMap(), header.getToSiteId(), SiteDTO::new);
+        data.put("toSiteCode", toSiteDTO != null ? toSiteDTO.getCode() : null);
+        data.put("toSiteName", toSiteDTO != null ? toSiteDTO.getName() : null);
+        data.put("toSiteAddress", toSiteDTO != null ? toSiteDTO.getAddress() : null);
+
+        // Loai tien te
+        UnitInfo unitInfo = safeGet(response.getUnitInfoMap(), header.getCurrency(), UnitInfo::new);
+        data.put("currencyCode", unitInfo != null ? unitInfo.getCode() : null);
+        data.put("currencyName", unitInfo != null ? unitInfo.getName() : null);
+
+        // So chung tu
+        data.put("documentNo", header.getDocumentNo());
+
+        // So hoa don
+        data.put("invoiceNo", header.getInvoiceNo());
+
+        // Tong tien
+        data.put("totalAmount", MoneyUtils.format(header.getTotalAmount()));
+        data.put("totalAmountText", MoneyUtils.toVietnameseWords(header.getTotalAmount()));
+
+        // Mo ta
+        data.put("description", header.getDescription());
+    }
+
+    @Override
+    protected void bindInfoBusinessTransaction(RequestContext context, Map<String, Object> data, InvHeaderDTO header, LotTransactionDTO transaction, ExportResponse<InvHeaderDTO> response) {
+        LotTransactionTransferDTO transferDTO = transaction.getLotTransactionTransferDTO();
+        if (ObjectUtils.isNotEmpty(transferDTO)) {
+            WarehouseDTO toLocationDTO = safeGet(response.getWarehouseDTOMap(), transferDTO.getLocationId(), WarehouseDTO::new);
+            data.put("toLocationCode", toLocationDTO != null ? toLocationDTO.getCode() : null);
+            data.put("toLocationName", toLocationDTO != null ? toLocationDTO.getName() : null);
+
+            WarehouseDTO toWarehouseDTO = safeGet(response.getWarehouseDTOMap(), transferDTO.getWarehouseId(), WarehouseDTO::new);
+            data.put("toWarehouseCode", toWarehouseDTO != null ? toWarehouseDTO.getCode() : null);
+            data.put("toWarehouseName", toWarehouseDTO != null ? toWarehouseDTO.getName() : null);
+        }
+
+        // Lay du lieu Kho
+        if (ObjectUtils.isNotEmpty(transaction.getLocationId())) {
+            WarehouseDTO warehouseDTO = safeGet(response.getWarehouseDTOMap(), transaction.getLocationId(), WarehouseDTO::new);
+            data.put("locationCode", warehouseDTO != null ? warehouseDTO.getCode() : null);
+            data.put("locationName", warehouseDTO != null ? warehouseDTO.getName() : null);
+        }
+
+        // Ma lo
+        data.put("lotCode", transaction.getLotCode());
+
+        // Don gia
+        data.put("unitCost", MoneyUtils.format(transaction.getUnitCost()));
+
+        // Thanh tien
+        BigDecimal totalAmount = transaction.getTotalAmount();
+        if (ObjectUtils.isEmpty(totalAmount)) {
+            double unitCost = transaction.getUnitCost();
+            double quantity = transaction.getQuantity();
+
+            totalAmount = BigDecimal.valueOf(unitCost).multiply(BigDecimal.valueOf(quantity));
+        }
+        data.put("totalAmount", MoneyUtils.format(totalAmount));
+    }
+
+    @Override
+    protected void loadAdditionalReferences(RequestContext context, IdCollector idCollector, ExportResponse<InvHeaderDTO> response) {
+
+    }
+
+}

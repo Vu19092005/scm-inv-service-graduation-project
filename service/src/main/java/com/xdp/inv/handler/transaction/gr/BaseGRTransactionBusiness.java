@@ -1,0 +1,166 @@
+package com.xdp.inv.handler.transaction.gr;
+
+import com.xdp.inv.dto.response.RefTransactionResponse;
+import com.xdp.inv.handler.transaction.AbstractBusinessHandler;
+import com.xdp.inv.model.InvHeader;
+import com.xdp.inv.service.InvAccountingService;
+import com.xdp.lib.dto.RequestContext;
+import com.xdp.lib.utils.StaticContextAccessor;
+import com.xdp.scm_inv.sdk.dto.*;
+import com.xdp.scm_inv.sdk.utils.ApplicationConstants;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.ObjectUtils;
+
+import java.math.BigDecimal;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+
+import static com.xdp.inv.utils.ValidateUtils.handleInfoMessages;
+
+@Slf4j
+public abstract class BaseGRTransactionBusiness extends AbstractBusinessHandler<InvTransactionDTO> {
+
+    protected abstract void afterProcess(
+            RequestContext context,
+            boolean showError,
+            InvTransactionDTO inputDTO,
+            InvTransactionDTO outputDTO,
+            RefTransactionResponse refResponse,
+            ItemDTO itemDTO,
+            double oldQuantity,
+            String oldUnit,
+            Long oldItemId,
+            Map<Long, List<InfoMessageDTO>> infoMessages
+    );
+
+    protected InvAccountingService invAccountingService() {
+        return StaticContextAccessor.getBean(InvAccountingService.class);
+    }
+
+    @Override
+    protected void processRecord(
+            RequestContext context,
+            InvHeader header,
+            InvTransactionDTO record,
+            RefTransactionResponse refResponse,
+            boolean showError,
+            String configWarehouse,
+            Map<Long, List<InfoMessageDTO>> infoMessages
+    ) {
+        Long id = record.getId();
+        Long checkId = record.getCheckId();
+        Long itemId = record.getItemId();
+        Long locationId = record.getLocationId();
+        Long warehouseId = record.getWarehouseId();
+        Double quantity = record.getQuantity();
+
+        if (ObjectUtils.isEmpty(quantity)) {
+            return;
+        }
+
+        Long oldItemId = null;
+        String oldUnit = null;
+        double oldQuantity = 0.0;
+
+        ItemDTO itemDTO = refResponse.getItemDTOMap().get(itemId);
+        if (ObjectUtils.isEmpty(itemDTO.getId())) {
+            handleInfoMessages(
+                    showError, infoMessages, checkId, "item",
+                    ApplicationConstants.ValidationCode.item_validate_not_found
+            );
+            return;
+        }
+        if (Boolean.FALSE.equals(itemDTO.getStock())) {
+            handleInfoMessages(showError, infoMessages, checkId, "item",
+                    ApplicationConstants.ValidationCode.item_validate_check_with_stock);
+            return;
+        }
+        record.setItemCode(itemDTO.getCode());
+        record.setPricingMethod(itemDTO.getPricingMethod());
+
+        if (ObjectUtils.isNotEmpty(locationId)) {
+            WarehouseDTO location = refResponse.getWarehouseDTOMap().get(locationId);
+            if (ObjectUtils.isNotEmpty(location)) {
+                record.setLocationType(location.getType());
+                if (ObjectUtils.isEmpty(record.getLocationPath())) {
+                    String pathCode = Optional.ofNullable(location.getPathCode()).orElse("");
+                    String locationPath = pathCode.isEmpty()
+                            ? location.getCode()
+                            : pathCode + "||" + location.getCode();
+                    record.setLocationPath(locationPath);
+                }
+            }
+        }
+
+        WarehouseDTO warehouseDTO = refResponse.getWarehouseDTOMap().getOrDefault(warehouseId, new WarehouseDTO());
+        if (ObjectUtils.isEmpty(warehouseDTO.getId())) {
+            handleInfoMessages(showError, infoMessages, checkId, "warehouse",
+                    ApplicationConstants.ValidationCode.warehouse_validate_not_found);
+        }
+
+        SiteDTO siteDTO = refResponse.getSiteDTOMap().get(record.getSiteId());
+        configWarehouse = siteDTO.getConfigWarehouse();
+
+        if (ObjectUtils.isNotEmpty(configWarehouse)) {
+            boolean isSameLocation = Objects.equals(locationId, warehouseId);
+
+            WarehouseDTO targetWarehouse = isSameLocation
+                    ? warehouseDTO
+                    : refResponse.getWarehouseDTOMap().getOrDefault(locationId, new WarehouseDTO());
+
+            String field = isSameLocation ? "warehouse" : "location";
+
+            if (!configWarehouse.equalsIgnoreCase(targetWarehouse.getType())) {
+                handleInfoMessages(
+                        showError, infoMessages, checkId, field,
+                        ApplicationConstants.ValidationCode.warehouse_validate_invalid_type_site_used,
+                        configWarehouse
+                );
+            }
+        }
+
+        InvTransactionDTO transaction = refResponse.getInvTransactionDTOMap().get(id);
+        if (ObjectUtils.isEmpty(transaction)) {
+            // record.setCode(generateCode(context, header));
+            record.setSiteId(header.getSiteId());
+            record.setInvHeaderId(header.getId());
+
+            transaction = InvTransactionDTO.create(context, header.getTransaction(), record);
+        } else {
+            oldItemId = transaction.getItemId();
+            oldQuantity = transaction.getQuantity();
+            oldUnit = transaction.getUnit();
+
+            transaction.update(context, header.getTransaction(), record);
+        }
+        transaction.setCheckId(checkId);
+
+        if (ObjectUtils.isEmpty(transaction.getWarehouseId())) {
+            handleInfoMessages(
+                    showError, infoMessages, checkId, "warehouse",
+                    ApplicationConstants.ValidationCode.warehouse_code_required
+            );
+        }
+
+        // Xu ly tai khoan
+        invAccountingService().processInvAccounting(context, header, transaction, refResponse);
+
+        // Goi hook de lop con xu ly them
+        afterProcess(
+                context, showError, record, transaction, refResponse, itemDTO,
+                oldQuantity, oldUnit, oldItemId, infoMessages
+        );
+
+        // Thuc hien cap nhap vao DB du lieu thay doi, tao moi
+        refResponse.getInvTransactionDTOMap().put(transaction.getId(), transaction);
+
+        // Cong lai so tien
+        BigDecimal totalAmount = Optional.ofNullable(transaction.getTotalAmount()).orElse(BigDecimal.ZERO);
+        refResponse.setTotalAmount(refResponse.getTotalAmount().add(totalAmount));
+    }
+
+    protected abstract String generateCode(RequestContext context, InvHeader header);
+
+}

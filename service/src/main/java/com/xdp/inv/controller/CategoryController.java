@@ -1,0 +1,293 @@
+package com.xdp.inv.controller;
+
+import com.xdp.inv.dto.request.CategoryRequest;
+import com.xdp.inv.service.CategoryService;
+import com.xdp.inv.utils.ApplicationPermission;
+import com.xdp.lib.annotation.ActionMapping;
+import com.xdp.lib.dto.RequestContext;
+import com.xdp.lib.utils.ResponseUtils;
+import com.xdp.scm_inv.sdk.dto.search.BasicSearch;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.Parameter;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.domain.Pageable;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+@RestController
+@RequestMapping("/category")
+@RequiredArgsConstructor
+
+public class CategoryController {
+
+    @Autowired
+    private CategoryService categoryService;
+
+    @PostMapping
+    @Operation(summary = "Create new category")
+    @ActionMapping(action = ApplicationPermission.CREATE)
+    public ResponseEntity<?> create(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Valid @RequestBody CategoryRequest request
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(categoryService.create(RequestContext.of(cid, uid), request));
+        } catch (Exception ex) {
+            return ResponseUtils.handlerException(ex);
+        }
+    }
+
+    @PostMapping("/import/{type}")
+    @Operation(summary = "Create new category")
+    @ActionMapping(action = ApplicationPermission.CREATE)
+    public ResponseEntity<?> importData(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @PathVariable("type") String type,
+            @RequestParam(value = "force", defaultValue = "0") boolean forceUpdate,
+            @Valid @RequestBody List<CategoryRequest> requests
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(categoryService.importList(RequestContext.of(cid, uid), forceUpdate, type, requests));
+        } catch (Exception ex) {
+            return ResponseUtils.handlerException(ex);
+        }
+    }
+
+    @PutMapping("/{id}")
+    @Operation(summary = "Update existing category")
+    @ActionMapping(action = ApplicationPermission.UPDATE)
+    public ResponseEntity<?> update(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @PathVariable Long id,
+            @Valid @RequestBody CategoryRequest request
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(categoryService.update(RequestContext.of(cid, uid), id, request));
+        } catch (Exception ex) {
+            return ResponseUtils.handlerException(ex);
+        }
+    }
+
+    @PutMapping("/{id}/enable")
+    @Operation(summary = "Enable category")
+    @ActionMapping(action = ApplicationPermission.UPDATE)
+    public ResponseEntity<?> enable(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @PathVariable Long id
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(categoryService.enable(RequestContext.of(cid, uid), id));
+        } catch (Exception ex) {
+            return ResponseUtils.handlerException(ex);
+        }
+    }
+
+    @DeleteMapping("/{id}")
+    @Operation(summary = "Disable category")
+    @ActionMapping(action = ApplicationPermission.DELETE)
+    public ResponseEntity<?> disable(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @PathVariable Long id
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(categoryService.disable(RequestContext.of(cid, uid), id));
+        } catch (Exception ex) {
+            return ResponseUtils.handlerException(ex);
+        }
+    }
+
+    @GetMapping("/{id}")
+    @Operation(summary = "Get category by ID")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> findById(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @PathVariable Long id
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(categoryService.findById(RequestContext.of(cid, uid), id));
+        } catch (Exception ex) {
+            return ResponseUtils.handlerException(ex);
+        }
+    }
+
+    @PostMapping("get-by-ids")
+    @Operation(summary = "Get Categories by IDs")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getByIds(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Payload IDs") @RequestBody Set<Long> ids
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(categoryService.getByIds(RequestContext.of(cid, uid), ids));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PostMapping("get-by-codes")
+    @Operation(summary = "Get Categories by Codes")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getByCodes(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Payload Codes") @RequestBody Set<String> codes
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(categoryService.getByCodes(RequestContext.of(cid, uid), codes));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @GetMapping("/type/{type}")
+    @Operation(summary = "Get all category by type with paging and status filter")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getConfigsByType(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Path Variable Type") @PathVariable String type,
+            @Parameter(description = "Param Keyword") @RequestParam(value = "keyword", defaultValue = "#") String keyword,
+            @Parameter(description = "Param Status") @RequestParam(name = "status", defaultValue = "-1") Integer status,
+            Pageable pageable
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(categoryService.findByType(RequestContext.of(cid, uid), type, keyword, status, pageable));
+        } catch (Exception ex) {
+            return ResponseUtils.handlerException(ex);
+        }
+    }
+
+    @GetMapping("/list/type/{type}")
+    @Operation(summary = "Get all category by type with paging and status filter")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getByType(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Path Variable Type") @PathVariable String type,
+            @Parameter(description = "Param Status") @RequestParam(name = "status", defaultValue = "-1") Integer status
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(categoryService.getByType(RequestContext.of(cid, uid), type, status));
+        } catch (Exception ex) {
+            return ResponseUtils.handlerException(ex);
+        }
+    }
+
+    @PostMapping("/list/search/{type}")
+    @Operation(summary = "Get all category by type with paging and status filter")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> searchByType(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Path Variable Type") @PathVariable String type,
+            @Parameter(description = "Param Status") @RequestBody Map<String, Object> search,
+            Pageable pageable) {
+        try {
+            return ResponseUtils.handlerSuccess(categoryService.searchByType(RequestContext.of(cid, uid), type, search, pageable));
+        } catch (Exception ex) {
+            return ResponseUtils.handlerException(ex);
+        }
+    }
+
+    @PostMapping("/list/search")
+    @Operation(summary = "Get all category by type with paging and status filter")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getList(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @RequestBody BasicSearch searchRequest,
+            Pageable pageable
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(categoryService.getAll(RequestContext.of(cid, uid), searchRequest, pageable));
+        } catch (Exception ex) {
+            return ResponseUtils.handlerException(ex);
+        }
+    }
+
+
+    // =============== Cache Management Endpoints ===============
+
+    @PostMapping("/cache/by-ids")
+    @Operation(summary = "Get BaseCategories by IDs with Redis cache")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getCategoriesByIds(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @RequestBody Set<Long> categoryIds
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(
+                    categoryService.getByIds(RequestContext.of(cid, uid), categoryIds)
+            );
+        } catch (Exception ex) {
+            return ResponseUtils.handlerException(ex);
+        }
+    }
+
+    @GetMapping("/cache/{id}")
+    @Operation(summary = "Get BaseCategory by ID with Redis cache")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getCategoryById(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @PathVariable Long id
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(
+                    categoryService.getById(RequestContext.of(cid, uid), id)
+            );
+        } catch (Exception ex) {
+            return ResponseUtils.handlerException(ex);
+        }
+    }
+
+
+    @DeleteMapping("/cache/clear")
+    @Operation(summary = "Clear category cache for company")
+    @ActionMapping(action = ApplicationPermission.UPDATE)
+    public ResponseEntity<?> clearCache(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid
+    ) {
+        try {
+            categoryService.clearCache(RequestContext.of(cid, uid));
+            return ResponseUtils.handlerSuccess("Cache cleared successfully");
+        } catch (Exception ex) {
+            return ResponseUtils.handlerException(ex);
+        }
+    }
+
+    @GetMapping("/by-level/{type}")
+    @Operation(summary = "Get BaseCategory by ID with Redis cache")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getByLevel(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Path Variable Type") @PathVariable String type,
+            @Parameter(description = "Param Level") @RequestParam(value = "level", defaultValue = "3") Integer level
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(
+                    categoryService.getByLevel(RequestContext.of(cid, uid), type, level)
+            );
+        } catch (Exception ex) {
+            return ResponseUtils.handlerException(ex);
+        }
+    }
+
+
+}

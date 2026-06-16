@@ -1,0 +1,359 @@
+package com.xdp.inv.controller;
+
+import com.xdp.inv.dto.search.WarehouseSearch;
+import com.xdp.inv.service.WarehouseService;
+import com.xdp.inv.utils.ApplicationPermission;
+import com.xdp.lib.annotation.ActionMapping;
+import com.xdp.lib.dto.RequestContext;
+import com.xdp.lib.utils.ResponseUtils;
+import com.xdp.scm_inv.sdk.client.WarehouseClient;
+import com.xdp.scm_inv.sdk.dto.WarehouseDTO;
+import com.xdp.scm_inv.sdk.dto.search.BasicSearch;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.Parameter;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import io.vertx.core.json.JsonObject;
+import jakarta.validation.Valid;
+import lombok.AccessLevel;
+import lombok.RequiredArgsConstructor;
+import lombok.experimental.FieldDefaults;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.domain.Pageable;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+@Slf4j
+@RestController
+@RequestMapping("/warehouse")
+@RequiredArgsConstructor
+@FieldDefaults(level = AccessLevel.PRIVATE)
+@Tag(name = "WarehouseController", description = "Warehouse Controller")
+public class WarehouseController {
+
+    final WarehouseService warehouseService;
+    final WarehouseClient warehouseClient;
+
+    @PostMapping
+    @Operation(summary = "Create new warehouse")
+    @ActionMapping(action = ApplicationPermission.CREATE)
+    public ResponseEntity<?> create(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Payload DTO") @Valid @RequestBody WarehouseDTO dto
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.create(RequestContext.of(cid, uid), dto));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PutMapping("/{id}")
+    @Operation(summary = "Update existing warehouse")
+    @ActionMapping(action = ApplicationPermission.UPDATE)
+    public ResponseEntity<?> update(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Path Variable ID") @PathVariable("id") Long id,
+            @Parameter(description = "Payload DTO") @Valid @RequestBody WarehouseDTO dto
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.update(RequestContext.of(cid, uid), id, dto));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PutMapping("/{id}/enable")
+    @Operation(summary = "Enable warehouse")
+    @ActionMapping(action = ApplicationPermission.UPDATE)
+    public ResponseEntity<?> enable(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Path Variable ID") @PathVariable("id") Long id
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.enable(RequestContext.of(cid, uid), id));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @DeleteMapping("/{id}")
+    @Operation(summary = "Disable warehouse")
+    @ActionMapping(action = ApplicationPermission.DELETE)
+    public ResponseEntity<?> disable(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Path Variable ID") @PathVariable("id") Long id
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.disable(RequestContext.of(cid, uid), id));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @GetMapping("/{id}")
+    @Operation(summary = "Get warehouse by ID")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> findById(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Path Variable ID") @PathVariable("id") Long id
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.findById(RequestContext.of(cid, uid), id));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PostMapping("get-by-ids")
+    @Operation(summary = "Get item by IDs")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getByIds(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Payload IDs") @RequestBody Set<Long> ids
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.getListByIds(RequestContext.of(cid, uid), ids));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PostMapping("get-by-codes")
+    @Operation(summary = "Get item by Codes")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getByCodes(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Payload Codes") @RequestBody Set<String> codes
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.getByCodes(RequestContext.of(cid, uid), codes));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PostMapping("find-by-codes")
+    @Operation(summary = "Find item by Codes")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> findByCodes(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Payload Codes") @RequestBody Set<String> codes
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.findByCodes(RequestContext.of(cid, uid), codes));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PostMapping("get-by-site-ids")
+    @Operation(summary = "Get item by SiteIds")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getBySiteIds(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Payload SiteIds") @RequestBody Set<Long> siteIds
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.getBySiteIds(RequestContext.of(cid, uid), siteIds));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @GetMapping("/site/{siteId}")
+    @Operation(summary = "Get all warehouses by site ID")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> findBySiteId(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Path Variable SiteID") @PathVariable Long siteId,
+            @Parameter(description = "Param Status") @RequestParam(name = "status", defaultValue = "-1") Integer status
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.findBySiteId(RequestContext.of(cid, uid), siteId, status));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PostMapping("/site/list")
+    @Operation(summary = "Get all warehouses by site ID")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> findBySiteIdIn(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Path Variable SiteID") @RequestBody List<Long> siteId,
+            @Parameter(description = "Param Status") @RequestParam(name = "status", defaultValue = "-1") Integer status
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.findBySiteIdIn(RequestContext.of(cid, uid), siteId, status));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PostMapping("/site/{siteId}/search")
+    @Operation(summary = "Get all warehouses by site ID with paging and status filter")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getAllBySiteId(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Path Variable SiteID") @PathVariable Long siteId,
+            @Parameter(description = "Payload Search") @RequestBody BasicSearch search,
+            @Parameter(description = "Pageable") Pageable pageable
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.getAllBySiteId(RequestContext.of(cid, uid), siteId, search, pageable));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PostMapping("/list/search")
+    @Operation(summary = "Get all warehouses with paging and status filter")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getList(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Payload Search") @RequestBody WarehouseSearch search,
+            @Parameter(description = "Pageable") Pageable pageable
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.getAllBySiteId(RequestContext.of(cid, uid), search.getSiteId(), search, pageable));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PostMapping("/list-by")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getListBy(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Payload Search") @RequestBody WarehouseSearch search
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.getListBy(RequestContext.of(cid, uid), search));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @GetMapping("/{id}/children")
+    @Operation(summary = "Get direct children of a warehouse")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getChildren(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Path Variable ID") @PathVariable("id") Long id
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.findChildren(RequestContext.of(cid, uid), id));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @GetMapping("/roots")
+    @Operation(summary = "Get all root warehouses (warehouses without parent)")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getRootWarehouses(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.findRootWarehouses(RequestContext.of(cid, uid)));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @GetMapping("/leaves")
+    @Operation(summary = "Get all leaf warehouses (warehouses without children)")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getLeafWarehouses(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.findLeafWarehouses(RequestContext.of(cid, uid)));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @GetMapping("/type/{type}")
+    @Operation(summary = "Get warehouses by type")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getByType(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Path Variable Type") @PathVariable String type
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.findByType(RequestContext.of(cid, uid), type));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @GetMapping("/all/warehouse")
+    @Operation(summary = "Get warehouses by type")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getAllWarehouse(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.getAllWarehouse(RequestContext.of(cid, uid)));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PostMapping("/all")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getAll(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Payload Search") @RequestBody WarehouseSearch search
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(warehouseService.getAll(RequestContext.of(cid, uid), search));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PostMapping("/test-cache")
+    @ActionMapping(action = ApplicationPermission.CREATE)
+    public ResponseEntity<?> testCache(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Request Payload") @RequestBody Map<String, Object> payload
+    ) {
+        try {
+            JsonObject search = new JsonObject(payload);
+            List<String> codes = (List<String>) search.getJsonArray("codes").getList();
+            Map<String, WarehouseDTO> warehouseDTOMap = warehouseClient.getMapByCodes(RequestContext.of(cid, uid), new HashSet<>(codes));
+            return ResponseUtils.handlerSuccess(warehouseDTOMap);
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+}

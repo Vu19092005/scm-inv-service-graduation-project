@@ -1,0 +1,1417 @@
+package com.xdp.inv.service;
+
+import com.xdp.inv.dto.CategoryInfo;
+import com.xdp.inv.dto.ItemWithCategoryInfo;
+import com.xdp.inv.dto.md.ItemSyncRequest;
+import com.xdp.inv.dto.request.ItemAttributeRequest;
+import com.xdp.inv.dto.request.ItemCostRequest;
+import com.xdp.inv.dto.request.ItemExchangeRequest;
+import com.xdp.inv.dto.request.ItemRequest;
+import com.xdp.inv.dto.response.CostItemResponse;
+import com.xdp.inv.dto.response.ItemWarehouseSuggestResponse;
+import com.xdp.inv.dto.search.CostItemSearch;
+import com.xdp.inv.model.*;
+import com.xdp.inv.observer.event.ItemChangeEvent;
+import com.xdp.inv.repository.ItemAttributeRepo;
+import com.xdp.inv.repository.ItemExchangeRepo;
+import com.xdp.inv.repository.ItemRepo;
+import com.xdp.inv.repository.ItemWarehouseRepo;
+import com.xdp.inv.repository.custom.ItemCustomRepo;
+import com.xdp.inv.repository.custom.ItemSiteCustomRepo;
+import com.xdp.inv.service.support.SupportService;
+import com.xdp.inv.utils.MapUtils;
+import com.xdp.kafka.dto.EventRequest;
+import com.xdp.kafka.service.EventPublish;
+import com.xdp.lib.dto.RequestContext;
+import com.xdp.lib.exceptions.BusinessException;
+import com.xdp.lib.exceptions.EntityNotFoundException;
+import com.xdp.lib.tenant.TenantManager;
+import com.xdp.lib.utils.MessageContext;
+import com.xdp.lib.utils.SnowflakeId;
+import com.xdp.lib.utils.StaticContextAccessor;
+import com.xdp.md.sdk.dto.UnitInfo;
+import com.xdp.md.sdk.shared.UnitSharedService;
+import com.xdp.scm_inv.sdk.client.ItemClient;
+import com.xdp.scm_inv.sdk.dto.CategoryDTO;
+import com.xdp.scm_inv.sdk.dto.ItemDTO;
+import com.xdp.scm_inv.sdk.dto.ItemExchangeDTO;
+import com.xdp.scm_inv.sdk.dto.condition.ConditionConstants;
+import com.xdp.scm_inv.sdk.dto.response.ItemSuggestResponse;
+import com.xdp.scm_inv.sdk.dto.response.ItemWarehouseResponse;
+import com.xdp.scm_inv.sdk.dto.search.BasicSearch;
+import com.xdp.scm_inv.sdk.dto.search.ItemSearch;
+import com.xdp.scm_inv.sdk.utils.ApplicationConstants;
+import com.xdp.scm_inv.sdk.utils.ApplicationConstants.ValidationCode;
+import com.xdp.scm_inv.sdk.utils.CodeValidator;
+import com.xdp.scm_inv.sdk.utils.TextSanitizer;
+import io.vertx.core.json.JsonObject;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.ObjectUtils;
+import org.apache.commons.lang3.StringUtils;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.Pageable;
+import org.springframework.jdbc.datasource.DataSourceUtils;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+
+import java.math.BigDecimal;
+import java.sql.Connection;
+import java.time.Instant;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+
+/**
+ * Refactored ItemService using new code generation architecture
+ * Clean separation of concerns with improved performance
+ */
+@Service
+@RequiredArgsConstructor
+@Slf4j
+public class ItemService {
+
+    private final ItemRepo itemRepo;
+    private final ItemExchangeRepo exchangeRepo;
+    private final CategoryService categoryService;
+    private final CategoryInfoService categoryInfoService;
+    private final CodeGeneratorService codeGeneratorService;
+    private final ItemAttributeService itemAttributeService;
+    private final ItemExchangeRepo itemExchangeRepo;
+    private final ItemWarehouseRepo itemWarehouseRepo;
+    private final ItemExchangeService itemExchangeService;
+    private final SupportService supportService;
+    private final UnitSharedService unitSharedService;
+
+    private final ItemClient itemClient;
+    private final ItemCustomRepo itemCustomRepo;
+    private final ItemSiteCustomRepo itemSiteCustomRepo;
+    private final ItemAttributeRepo itemAttributeRepo;
+    private final ApplicationEventPublisher publisher;
+    // private final SyncCouchDB itemSyncCouchDB;
+
+    BiFunction<ValidationCode, Object[], String> message = (c, args) -> MessageContext.getMessage(c.getMsg(), args);
+
+    // =============== CRUD Operations ===============
+
+    @Transactional
+    public Item create(RequestContext context, ItemRequest request) {
+        validate(context, request, null);
+        // Generate code using new architecture
+        String code = ObjectUtils.isNotEmpty(request.getCode()) ? request.getCode() : generateItemCode(context, request);
+
+        // Validate Code format
+        code = CodeValidator.validateAndNormalize(code);
+        code = TextSanitizer.clean(code);
+
+        request.setCode(code);
+        // Check code uniqueness after generation
+        checkCodeExists(context, request);
+        // Create and save item
+        Item item = Item.of(context, request);
+        Item savedItem = itemRepo.save(item);
+        // Process ItemAttribute
+        itemAttributeService.processCreate(context, savedItem.getId(), request.getGoodsGroupId(), request.getAttributes());
+        // Send event notification
+        ItemDTO itemDTO = savedItem.toItemDto();
+
+        // Gan du lieu cho DTO
+        itemDTO.setItemType(request.getItemType());
+        itemDTO.setItemType(request.getItemType());
+        itemDTO.setGoodsGroupCode(request.getGoodsGroupCode());
+        itemDTO.setAccountId(request.getAccountId());
+        itemDTO.setRevenueAccount(request.getRevenueAccount());
+        itemDTO.setCogsAccount(request.getCogsAccount());
+
+        if (request.getExchanges() != null) {
+            List<ItemExchange> exchanges = createExchange(context, item, request.getExchanges());
+            itemDTO = savedItem.toItemDto(exchanges);
+        }
+
+        itemClient.putCache(context, List.of(itemDTO));
+        log.info("Created item: {} with code: {}", savedItem.getId(), code);
+        sendItemEvent(context, savedItem, ApplicationConstants.CMD_CREATE);
+        publisher.publishEvent(new ItemChangeEvent(this, item));
+        return savedItem;
+    }
+
+    public List<ItemExchange> createExchange(RequestContext context, Item item, List<ItemExchangeRequest> exchanges) {
+        exchangeRepo.removeAllByItem(item.getCompanyId(), item.getId());
+        return exchangeRepo.saveAll(ItemExchange.of(context, item, exchanges));
+    }
+
+    @Transactional
+    public ItemDTO update(RequestContext context, Long id, ItemRequest request) {
+        Item existingItem = findById(context, id);
+        validate(context, request, existingItem);
+        // Update item properties
+        existingItem.update(context, request);
+        itemRepo.save(existingItem);
+        // Send event notification
+        sendItemEvent(context, existingItem, ApplicationConstants.CMD_UPDATE);
+
+        List<ItemExchange> itemExchanges = null;
+        if (request.getExchanges() != null) {
+            itemExchanges = createExchange(context, existingItem, request.getExchanges());
+        }
+
+        ItemDTO itemDTO;
+        if (itemExchanges != null && !itemExchanges.isEmpty()) {
+            itemDTO = existingItem.toItemDto(itemExchanges);
+        } else {
+            itemDTO = existingItem.toItemDto();
+        }
+
+        // Gan du lieu cho DTO
+        itemDTO.setItemType(request.getItemType());
+        itemDTO.setGoodsGroupCode(request.getGoodsGroupCode());
+        itemDTO.setAccountId(request.getAccountId());
+        itemDTO.setRevenueAccount(request.getRevenueAccount());
+        itemDTO.setCogsAccount(request.getCogsAccount());
+
+        log.info("Updated item: {}", id);
+        itemClient.putCache(context, List.of(itemDTO));
+        publisher.publishEvent(new ItemChangeEvent(this, existingItem));
+        return itemDTO;
+    }
+
+    @Transactional
+    public Item changeStatus(RequestContext context, Long id, Integer status) {
+        Item item = findById(context, id);
+        item.changeStatus(context, status);
+        Item updatedItem = itemRepo.save(item);
+        // Send event notification
+        sendItemEvent(context, updatedItem, ApplicationConstants.CMD_UPDATE);
+        log.info("Changed status for item: {} to status: {}", id, status);
+        ItemDTO itemDTO = itemClient.getById(context, id).orElse(getExchange(context, updatedItem));
+        itemClient.putCache(context, itemDTO);
+        publisher.publishEvent(new ItemChangeEvent(this, updatedItem));
+        return updatedItem;
+    }
+
+    public ItemDTO getExchange(RequestContext context, Item item) {
+        if (item == null || item.getId() == null) {
+            return null;
+        }
+        Stream<ItemExchangeDTO> exchanges = itemExchangeRepo.getItemExchangeDTOByIds(context.getCompanyId(), Set.of(item.getId()));
+        return item.fromExchangeDTO(exchanges.toList());
+    }
+
+    @Transactional
+    public Item enable(RequestContext context, Long id) {
+        return changeStatus(context, id, ApplicationConstants.ENTITY_ACTIVE);
+    }
+
+    @Transactional
+    public Item disable(RequestContext context, Long id) {
+        return changeStatus(context, id, ApplicationConstants.ENTITY_INACTIVE);
+    }
+
+    @Transactional(readOnly = true)
+    public Item findById(RequestContext context, Long id) {
+        return itemRepo.findByCompanyIdAndId(context.getCompanyId(), id)
+                .orElseThrow(() -> new EntityNotFoundException(Item.class, id));
+    }
+
+    @Transactional(readOnly = true)
+    public ItemDTO getById(RequestContext context, Long id) {
+        log.info("Get item by id: {}", id);
+        List<ItemDTO> items = getByIds(context, Set.of(id));
+        if (items == null || items.isEmpty()) {
+            return null;
+        }
+        return items.getFirst();
+    }
+
+    @Transactional(readOnly = true)
+    public List<ItemDTO> getByIds(RequestContext context, Set<Long> ids) {
+        return getListByIds(context, ids);
+    }
+
+    @Transactional(readOnly = true)
+    public List<ItemDTO> getListByIds(RequestContext context, Set<Long> ids) {
+        return new ArrayList<>(getMapByIds(context, ids).values());
+    }
+
+    @Transactional(readOnly = true)
+    public Map<Long, ItemDTO> getMapByIds(RequestContext context, Set<Long> ids) {
+        Map<Long, ItemDTO> results = new ConcurrentHashMap<>();
+        if (ids == null || ids.isEmpty()) {
+            return results;
+        }
+
+        Set<Long> finds = new HashSet<>(ids);
+
+        Map<Long, ItemDTO> cached = itemClient.getCacheByIds(context, finds);
+
+        Map<Long, List<ItemExchangeDTO>> exchangeByItemId =
+                itemExchangeRepo
+                        .getItemExchangeDTOByIds(context.getCompanyId(), finds)
+                        .collect(Collectors.groupingBy(ItemExchangeDTO::getItemId));
+
+        if (ObjectUtils.isNotEmpty(cached)) {
+            enrichItemDTOs(context, cached.values(), exchangeByItemId);
+
+            results.putAll(cached);
+            finds.removeAll(cached.keySet());
+        }
+
+        if (finds.isEmpty()) {
+            return results;
+        }
+
+        Map<Long, ItemDTO> miss = itemRepo
+                .getItemDTOByIds(context.getCompanyId(), finds)
+                .collect(Collectors.toMap(ItemDTO::getId, Function.identity()));
+
+        if (miss.isEmpty()) {
+            return results;
+        }
+
+        enrichItemDTOs(context, miss.values(), exchangeByItemId);
+
+        itemClient.putCache(context, new ArrayList<>(miss.values()));
+        results.putAll(miss);
+
+        return results;
+    }
+
+    @Transactional(readOnly = true)
+    public List<ItemDTO> findByCodes(RequestContext context, Set<String> codes) {
+        return itemRepo
+                .getItemDTOByCodes(context.getCompanyId(), codes)
+                .toList();
+    }
+
+    @Transactional(readOnly = true)
+    public ItemDTO getByCode(RequestContext context, String code) {
+        List<ItemDTO> items = getByCodes(context, Set.of(code));
+        if (ObjectUtils.isEmpty(items)) {
+            return null;
+        }
+        return items.getFirst();
+    }
+
+    @Transactional(readOnly = true)
+    public List<ItemDTO> getByCodes(RequestContext context, Set<String> codes) {
+        List<ItemDTO> results = new ArrayList<>();
+        if (codes == null || codes.isEmpty()) {
+            return results;
+        }
+
+        Set<String> finds = new HashSet<>(codes);
+
+        Map<String, ItemDTO> cached = itemClient.getMapByCodes(context, finds);
+        if (ObjectUtils.isNotEmpty(cached)) {
+            results.addAll(cached.values());
+            finds.removeAll(cached.keySet());
+        }
+
+        if (finds.isEmpty()) {
+            return results;
+        }
+
+        Map<Long, List<ItemExchangeDTO>> exchangeByItemId =
+                itemExchangeRepo
+                        .getItemExchangeDTOByCodes(context.getCompanyId(), finds)
+                        .collect(Collectors.groupingBy(ItemExchangeDTO::getItemId));
+
+        List<ItemDTO> miss = itemRepo
+                .getItemDTOByCodes(context.getCompanyId(), finds)
+                .toList();
+
+        if (miss.isEmpty()) {
+            return results;
+        }
+
+        enrichItemDTOs(context, miss, exchangeByItemId);
+
+        itemClient.putCache(context, miss);
+
+        results.addAll(miss);
+        return results;
+    }
+
+    private void enrichItemDTOs(
+            RequestContext context,
+            Collection<ItemDTO> items,
+            Map<Long, List<ItemExchangeDTO>> exchangeMap
+    ) {
+        if (items.isEmpty()) return;
+
+        Set<Long> categoryIds = items.stream()
+                .flatMap(dto -> Stream.of(dto.getGoodsTypeId(), dto.getGoodsGroupId()))
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+
+        Map<Long, CategoryDTO> categoryMap =
+                categoryIds.isEmpty()
+                        ? Map.of()
+                        : categoryService.findByIds(context, categoryIds)
+                        .collect(Collectors.toMap(
+                                CategoryDTO::getId,
+                                Function.identity()
+                        ));
+
+        items.forEach(dto -> {
+            dto.setExchanges(exchangeMap.getOrDefault(dto.getId(), Collections.emptyList()));
+
+            CategoryDTO goodsType = categoryMap.get(dto.getGoodsTypeId());
+            if (goodsType != null) dto.setItemType(goodsType.getItemType());
+
+            CategoryDTO goodsGroup = categoryMap.get(dto.getGoodsGroupId());
+            if (goodsGroup != null) {
+                dto.setGoodsGroupCode(goodsGroup.getCode());
+                dto.setAccountId(goodsGroup.getAccountId());
+                dto.setRevenueAccount(goodsGroup.getRevenueAccount());
+                dto.setCogsAccount(goodsGroup.getCogsAccount());
+            }
+        });
+    }
+
+    @Transactional
+    public void syncMdItem(RequestContext context, ItemSyncRequest itemSyncRequest) {
+        validateCategories(context, itemSyncRequest);
+        if (itemSyncRequest.getId() == null) {
+            itemSyncRequest.setId(SnowflakeId.getInstance().nextId());
+        }
+        Optional<Item> item = itemRepo.findByCompanyIdAndId(context.getCompanyId(), itemSyncRequest.getId());
+        if (item.isPresent()) {
+            item.get().updateFrom(context, itemSyncRequest);
+        } else {
+            item = Optional.of(Item.of(context, itemSyncRequest));
+        }
+        itemRepo.save(item.get());
+
+        if (ObjectUtils.isNotEmpty(item.get().getGoodsTypeId())) {
+            Category category = categoryService.findById(context, item.get().getGoodsTypeId());
+            updateStockByGoodsType(context, category);
+        }
+        if (ObjectUtils.isNotEmpty(item.get().getGoodsGroupId())) {
+            Category category = categoryService.findById(context, item.get().getGoodsGroupId());
+            updateAccountByGoodsGroup(context, category);
+        }
+    }
+
+
+    @Transactional(readOnly = true)
+    public Stream<Item> findByIds(RequestContext context, Set<Long> ids) {
+        return itemRepo.findByCompanyIdAndIds(context.getCompanyId(), ids);
+    }
+
+    @Transactional(readOnly = true)
+    public Item findItemGoodsIssues(RequestContext context, Long id) {
+        //todo xử lý join lot và item site để ra giá cho item, check available trong item warehouse
+        return itemRepo.findByCompanyIdAndId(context.getCompanyId(), id)
+                .orElseThrow(() -> new EntityNotFoundException(Item.class, id));
+    }
+
+    @Transactional(readOnly = true)
+    public Map<Long, ItemSuggestResponse> getIdActiveByIds(RequestContext context, Set<Long> ids) {
+        return itemRepo.getIdActiveByIds(context.getCompanyId(), ids).collect(Collectors.toMap(ItemSuggestResponse::getId, item -> item));
+    }
+
+    @Transactional(readOnly = true)
+    public Page<ItemSuggestResponse> getSuggestions(RequestContext context, BasicSearch search, Pageable pageable) {
+        return itemRepo.getSuggest(context.getCompanyId(), search.getKeyword(), search.getItemTypes(), search.getIgnoreItemTypes(), pageable);
+    }
+
+    @Transactional(readOnly = true)
+    public Page<ItemDTO> search(RequestContext context, ItemSearch search, Pageable pageable) {
+        return itemCustomRepo.search(context, search, pageable);
+    }
+
+    @Transactional(readOnly = true)
+    public Page<ItemDTO> findSearch(RequestContext context, ItemSearch search, Pageable pageable) {
+        return itemRepo.findSearch(
+                context.getCompanyId(), search.getKeyword(), search.getGoodsTypeIds(),
+                search.getGoodsGroupIds(), search.getGoodsOriginIds(), search.getGoodsPropertyIds(),
+                search.getPricingMethods(), search.getUnits(), search.getAccountIds(), search.getStatus(), pageable);
+    }
+
+    @Transactional(readOnly = true)
+    public Page<ItemSuggestResponse> getSuggest(RequestContext context, BasicSearch search, Pageable pageable) {
+        return getSuggestions(context, search, pageable);
+    }
+
+    @Transactional(readOnly = true)
+    public Page<ItemWarehouseSuggestResponse> getSiteSuggest(RequestContext context, Long siteId, BasicSearch search, Pageable pageable) {
+        return itemRepo.getItemSiteSuggest(context.getCompanyId(), siteId, search.getIds(), search.getKeyword(), pageable);
+    }
+
+    @Transactional(readOnly = true)
+    public List<ItemSuggestResponse> getAll(RequestContext context, BasicSearch search) {
+        return itemRepo.getAll(context.getCompanyId(), search.getKeyword()).toList();
+    }
+
+    @Transactional(readOnly = true)
+    public Page<ItemSuggestResponse> searchItemWarehouse(RequestContext context, Long warehouseId, BasicSearch search, Pageable pageable) {
+        return itemRepo.searchItemWarehouse(context.getCompanyId(), warehouseId, search.getKeyword(), pageable);
+    }
+
+    @Transactional(readOnly = true)
+    public List<ItemSuggestResponse> searchItemWarehouseNoPage(RequestContext context, Long warehouseId, BasicSearch search) {
+        return itemRepo.searchItemWarehouseNoPage(context.getCompanyId(), warehouseId, search.getKeyword());
+    }
+
+    @Transactional(readOnly = true)
+    public Page<CostItemResponse> getItemStatistic(RequestContext context, Long warehouseId, CostItemSearch search, Pageable pageable) {
+        ItemWarehouseResponse itemWarehouse = itemWarehouseRepo.getItemWareHouseBy(context.getCompanyId(), warehouseId, search.getItemId()).orElse(null);
+        if (ObjectUtils.isEmpty(itemWarehouse)) {
+            return new PageImpl<>(Collections.emptyList(), pageable, 0L);
+        }
+        Double pickQuantity = 0.0;
+        if (search.getTransactionId() != null) {
+            pickQuantity = getLotTransactionService().getPickQuantity(context, search.getTransactionId());
+        }
+        Double quantity = itemWarehouse.getAvailable() + pickQuantity;
+        Map<String, Double> exchanges = itemExchangeService.convertToAllUnits(context, itemWarehouse.getId(), quantity, itemWarehouse.getUnit());
+        List<CostItemResponse> items = CostItemResponse.of(itemWarehouse, exchanges);
+        return new PageImpl<>(items, Pageable.ofSize(items.size()), items.size());
+    }
+
+    @Transactional(readOnly = true)
+    public Page<CostItemResponse> getCostByLocation(
+            RequestContext context, Long locationId,
+            CostItemSearch search, Pageable pageable
+    ) {
+        ItemWarehouseResponse itemWarehouse = itemWarehouseRepo.getItemWareHouseBy(
+                context.getCompanyId(), -1L, locationId, search.getItemId()
+        ).orElse(null);
+
+        if (ObjectUtils.isEmpty(itemWarehouse)) {
+            return new PageImpl<>(Collections.emptyList(), pageable, 0L);
+        }
+        Double pickQuantity = 0.0;
+        if (search.getTransactionId() != null) {
+            pickQuantity = getLotTransactionService().getPickQuantity(context, search.getTransactionId());
+        }
+        Double quantity = itemWarehouse.getAvailable() + pickQuantity;
+        Map<String, Double> exchanges = itemExchangeService.convertToAllUnits(context, itemWarehouse.getId(), quantity, itemWarehouse.getUnit());
+        List<CostItemResponse> items = CostItemResponse.of(itemWarehouse, exchanges);
+        return new PageImpl<>(items, Pageable.ofSize(items.size()), items.size());
+    }
+
+    @Transactional(readOnly = true)
+    public List<ItemDTO> getItemWithInfoExchanges(
+            RequestContext context,
+            ItemSearch search
+    ) {
+        try (Stream<ItemSuggestResponse> stream =
+                     itemRepo.getItemWithInfoExchanges(
+                             context.getCompanyId(), search.getItemIds())) {
+            return stream.map(ItemDTO::toDTO).toList();
+        }
+    }
+
+    // =============== Code Generation ===============
+
+    /**
+     * Generate item code using CategoryInfo for clear category handling
+     */
+    public String generateItemCode(RequestContext context, ItemRequest request) {
+        try {
+            // Create CategoryInfo with proper fallbacks
+            CategoryInfo categoryInfo = categoryInfoService.createCategoryInfo(context, request);
+            // Create dynamic key from category info
+            // String dynamicKey = categoryInfo.createDynamicKey();
+            // Create parameters for pattern replacement
+            Map<String, Object> params = categoryInfo.createPatternParams();
+            // Add item-specific parameters
+            // params.put("name", request.getName());
+            // params.put("unit", request.getUnit());
+            // Direct call to CodeGeneratorService
+            return supportService.generateCode(context, ApplicationConstants.EntityType.item, null, params);
+            // return codeGeneratorService.generateCode(context, "Item", dynamicKey, params);
+        } catch (Exception e) {
+            log.error("Failed to generate item code for: {}", request.getName(), e);
+            throw new RuntimeException("Failed to generate item code: " + e.getMessage(), e);
+        }
+    }
+
+    public String generateItemCode(RequestContext context, Item item, Map<Long, CategoryDTO> categoryMap) {
+        try {
+            CategoryInfo categoryInfo = categoryInfoService.buildCategoryInfo(item, categoryMap);
+            Map<String, Object> params = categoryInfo.createPatternParams();
+            return supportService.generateCode(context, ApplicationConstants.EntityType.item, null, params);
+        } catch (Exception e) {
+            log.error("---> Failed to generate item code for: {}", item.getName(), e);
+            throw new RuntimeException("Failed to generate item code: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Generate codes for batch of items using CategoryInfo for clear handling
+     */
+    public void generateItemCodes(RequestContext context, Map<Long, CategoryDTO> categoryMap, List<ItemRequest> items,
+                                  Map<String, Object> globalParams) {
+        if (items == null || items.isEmpty()) {
+            return;
+        }
+
+        try {
+            // Group items by CategoryInfo dynamic key
+            Map<String, List<ItemWithCategoryInfo<?>>> itemsByDynamicKey = categoryInfoService.groupItemsByCategoryInfo(items, categoryMap);
+            // Generate codes for each group
+            itemsByDynamicKey.forEach((dynamicKey, groupItems) -> {
+                generateCodesForCategoryGroup(context, "Item", dynamicKey, groupItems);
+            });
+
+            log.info("Generated {} item codes in {} category groups", items.size(), itemsByDynamicKey.size());
+
+        } catch (Exception e) {
+            log.error("Failed to generate batch item codes", e);
+            throw new RuntimeException("Failed to generate batch item codes: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Generate codes for a group of items with same CategoryInfo
+     */
+    private void generateCodesForCategoryGroup(RequestContext context, String entity, String dynamicKey,
+                                               List<ItemWithCategoryInfo<?>> groupItems) {
+
+        // Generate codes for this group using direct CodeGeneratorService call
+        CodeGenerator baseGenerator = codeGeneratorService.getOrCreateBaseGenerator(context, entity);
+        List<String> codes = codeGeneratorService.generateCodes(context, baseGenerator, dynamicKey, groupItems, new HashMap<>());
+        for (int i = 0; i < groupItems.size() && i < codes.size(); i++) {
+            ItemWithCategoryInfo<ItemRequest> itemWithCategoryInfo = (ItemWithCategoryInfo<ItemRequest>) groupItems.get(i);
+            itemWithCategoryInfo.getItem().setCode(itemWithCategoryInfo.getCode());
+        }
+    }
+
+    /**
+     * Import items from batch data using new architecture
+     */
+    @Transactional
+    public Map<String, Object> importItems(RequestContext context, boolean update, boolean autoCode, List<ItemRequest> items) {
+        if (ObjectUtils.isEmpty(items)) {
+            return Map.of();
+        }
+
+        List<Item> insertList = new ArrayList<>();
+        List<Item> updateList = new ArrayList<>();
+        Set<Long> updatedIds = new HashSet<>();
+
+        // Preload Data
+        Set<Long> categoryIds = new HashSet<>();
+        Set<String> attributeCodes = new HashSet<>();
+        Set<String> itemCodes = new HashSet<>();
+
+        for (ItemRequest item : items) {
+            if (ObjectUtils.isNotEmpty(item.getGoodsTypeId())) categoryIds.add(item.getGoodsTypeId());
+            if (ObjectUtils.isNotEmpty(item.getGoodsGroupId())) categoryIds.add(item.getGoodsGroupId());
+            if (ObjectUtils.isNotEmpty(item.getGoodsOriginId())) categoryIds.add(item.getGoodsOriginId());
+            if (ObjectUtils.isNotEmpty(item.getCode())) itemCodes.add(item.getCode());
+
+            if (ObjectUtils.isNotEmpty(item.getAttributes())) {
+                for (ItemAttributeRequest attr : item.getAttributes()) {
+                    if (ObjectUtils.isNotEmpty(attr.getCode())) {
+                        attributeCodes.add(attr.getCode());
+                    }
+                }
+            }
+        }
+
+        Map<Long, List<ItemAttribute>> existAttrMap = update ? itemAttributeRepo
+                .findByItemCodes(context.getCompanyId(), itemCodes)
+                .collect(Collectors.groupingBy(ItemAttribute::getItemId))
+                : new HashMap<>();
+
+        // Danh muc tim qua Ids
+        Map<Long, CategoryDTO> categoryMap = categoryService.getByIds(context, categoryIds)
+                .stream().collect(Collectors.toMap(CategoryDTO::getId, Function.identity()));
+
+        // Danh muc tim qua Codes
+        Map<String, CategoryDTO> attributeCategoryMap =
+                categoryService.getTypeAndCodesByMap(
+                        context, ApplicationConstants.CategoryType.attribute.name(), attributeCodes
+                );
+
+        Map<String, UnitInfo> unitMap = unitSharedService.getUnitByCompany(context.getCompanyId());
+
+        Map<String, Item> existItems =
+                itemRepo.findItemByCodes(context.getCompanyId(), itemCodes)
+                        .collect(Collectors.toMap(Item::getCode, Function.identity()));
+
+        // Validate
+        Map<Long, Object> errors = validateItems(
+                context, update, autoCode,
+                items, existItems, categoryMap,
+                attributeCategoryMap, unitMap
+        );
+
+        if (ObjectUtils.isNotEmpty(errors)) {
+            return Map.of("errors", errors);
+        }
+
+        List<ItemAttribute> attributeList = new ArrayList<>();
+
+        for (ItemRequest req : items) {
+            String code = ObjectUtils.isNotEmpty(req.getCode())
+                    ? req.getCode()
+                    : (autoCode ? generateItemCode(context, req) : null);
+
+            String errorMsg = CodeValidator.checkValidate(code);
+
+            if (ObjectUtils.isNotEmpty(errorMsg)) {
+                errors.put(req.getId(), Map.of("code", errorMsg));
+                continue;
+            }
+
+            // clean + normalize
+            code = TextSanitizer.clean(code);
+            req.setCode(code);
+
+            Item item = existItems.get(code);
+
+            if (ObjectUtils.isNotEmpty(item)) {
+                item.update(context, req);
+                updateList.add(item);
+                updatedIds.add(item.getId());
+            } else {
+                item = Item.of(context, req);
+                item.setDescription("IMPORT FROM FUNCTION");
+                insertList.add(item);
+            }
+
+            // Build attributes
+            Map<Long, Map<String, String>> attrErrors = new HashMap<>();
+            Map<String, List<Object>> groupedAttrs = processAndValidateAttributes(req, attributeCategoryMap, attrErrors);
+
+            if (ObjectUtils.isNotEmpty(attrErrors)) {
+                errors.putAll(attrErrors);
+            }
+
+            if (ObjectUtils.isNotEmpty(errors)) {
+                return Map.of("errors", errors);
+            }
+
+            // Xu ly attributes cho item
+            processItemAttributes(
+                    context, item, groupedAttrs, existAttrMap,
+                    attributeCategoryMap, update, attributeList
+            );
+        }
+
+        // Update Data
+        if (ObjectUtils.isNotEmpty(updateList)) {
+            itemRepo.saveAll(updateList);
+        }
+        // Insert Data
+        if (ObjectUtils.isNotEmpty(insertList)) {
+            itemRepo.saveAll(insertList);
+        }
+        // Insert/Update ItemAttribute
+        if (ObjectUtils.isNotEmpty(attributeList)) {
+            itemAttributeRepo.saveAll(attributeList);
+        }
+
+        registerAfterCommit(context, insertList, updateList, updatedIds);
+
+        return Map.of();
+    }
+
+    private void registerAfterCommit(
+            RequestContext context,
+            List<Item> insertList,
+            List<Item> updateList,
+            Set<Long> updatedIds
+    ) {
+        TransactionSynchronizationManager.registerSynchronization(
+                new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        if (ObjectUtils.isNotEmpty(insertList)) {
+                            insertList.forEach(i ->
+                                    sendItemEvent(context, i, ApplicationConstants.CMD_CREATE)
+                            );
+                        }
+
+                        if (ObjectUtils.isNotEmpty(updateList)) {
+                            itemClient.removeCache(context, updatedIds);
+
+                            updateList.forEach(i ->
+                                    sendItemEvent(context, i, ApplicationConstants.CMD_UPDATE)
+                            );
+                        }
+                    }
+                }
+        );
+    }
+
+    public Map<Long, Object> validateItems(
+            RequestContext context,
+            boolean update,
+            boolean autoCode,
+            List<ItemRequest> items,
+            Map<String, Item> existItems,
+            Map<Long, CategoryDTO> categoryMap,
+            Map<String, CategoryDTO> attributeCategoryMap,
+            Map<String, UnitInfo> unitMap
+    ) {
+        Map<Long, Object> errors = new HashMap<>();
+
+        for (ItemRequest item : items) {
+            Map<String, Object> error = validateItem(
+                    context, update, autoCode, item,
+                    existItems, categoryMap,
+                    attributeCategoryMap,
+                    unitMap
+            );
+
+            if (!error.isEmpty()) {
+                errors.put(item.getId(), error);
+            }
+        }
+
+        return errors;
+    }
+
+    private Map<String, Object> validateItem(
+            RequestContext context,
+            boolean update,
+            boolean autoCode,
+            ItemRequest item,
+            Map<String, Item> existItems,
+            Map<Long, CategoryDTO> categoryMap,
+            Map<String, CategoryDTO> attributeCategoryMap,
+            Map<String, UnitInfo> unitMap
+    ) {
+        Map<String, Object> error = new HashMap<>();
+
+        validateBasic(item, update, autoCode, existItems, error);
+
+        validateCategory(item, categoryMap, error);
+
+        validateBusiness(item, error);
+
+        validateUnit(item, unitMap, error);
+
+        return error;
+    }
+
+    private void validateBasic(
+            ItemRequest item,
+            boolean update,
+            boolean autoCode,
+            Map<String, Item> existItems,
+            Map<String, Object> error
+    ) {
+        String code = StringUtils.trimToNull(item.getCode());
+
+        if (!autoCode && code == null) {
+            error.put("code", getMessage(ValidationCode.item_validate_required_code));
+        }
+
+        if (!update && code != null && existItems.containsKey(code)) {
+            error.put("code", getMessage(ValidationCode.item_code_exists));
+        }
+
+        String name = item.getName();
+        if (ObjectUtils.isEmpty(name)) {
+            error.put("name", getMessage(ValidationCode.item_validate_required_name));
+        } else {
+            name = TextSanitizer.clean(name);
+            item.setName(name);
+        }
+    }
+
+    private void validateCategory(
+            ItemRequest item,
+            Map<Long, CategoryDTO> categoryMap,
+            Map<String, Object> error
+    ) {
+        validateRequiredCategory(error, item.getGoodsGroupId(), "goodsGroup",
+                ValidationCode.item_validate_required_group,
+                ValidationCode.item_validate_not_found_group,
+                categoryMap);
+
+        validateRequiredCategory(error, item.getGoodsTypeId(), "goodsType",
+                ValidationCode.item_validate_required_type,
+                ValidationCode.item_validate_not_found_type,
+                categoryMap);
+
+        validateOptionalCategory(error, item.getGoodsOriginId(),
+                "goodsOrigin", ValidationCode.item_validate_not_found_origin,
+                categoryMap);
+
+        validateOptionalCategory(error, item.getGoodsPropertyId(),
+                "goodsProperty", ValidationCode.item_validate_not_found_property,
+                categoryMap);
+    }
+
+    private void validateBusiness(ItemRequest item, Map<String, Object> error) {
+        if (item.getPricingMethod() == null) {
+            error.put("pricingMethod", getMessage(ValidationCode.item_validate_required_pricing_method));
+        }
+
+        if (Objects.equals(ApplicationConstants.PricingMethod.SC.getValue(), item.getPricingMethod())
+                && (item.getStandardCost() == null || item.getStandardCost() < 0)) {
+            error.put("standardCost", getMessage(ValidationCode.item_validate_required_standard_cost));
+        }
+
+        if (item.getMinOnHand() != null
+                && item.getMaxOnHand() != null
+                && item.getMinOnHand() > item.getMaxOnHand()) {
+            error.put("minOnHand", getMessage(ValidationCode.item_validate_equals_min_max_on_hand));
+        }
+    }
+
+    private void validateUnit(
+            ItemRequest item,
+            Map<String, UnitInfo> unitMap,
+            Map<String, Object> error
+    ) {
+        String unit = StringUtils.trimToNull(item.getUnit());
+
+        if (unit == null) {
+            error.put("unit", getMessage(ValidationCode.item_validate_required_unit));
+        } else if (!unitMap.containsKey(unit)) {
+            error.put("unit", getMessage(ValidationCode.item_validate_not_found_unit));
+        }
+    }
+
+    private void validateRequiredCategory(
+            Map<String, Object> error,
+            Long id,
+            String field,
+            ValidationCode required,
+            ValidationCode notFound,
+            Map<Long, CategoryDTO> categoryMap
+    ) {
+        if (id == null) {
+            error.put(field, getMessage(required));
+        } else if (!categoryMap.containsKey(id)) {
+            error.put(field, getMessage(notFound));
+        }
+    }
+
+    private void validateOptionalCategory(
+            Map<String, Object> error,
+            Long id,
+            String field,
+            ValidationCode notFound,
+            Map<Long, CategoryDTO> categoryMap
+    ) {
+        if (id != null && !categoryMap.containsKey(id)) {
+            error.put(field, getMessage(notFound));
+        }
+    }
+
+    private Map<String, List<Object>> processAndValidateAttributes(
+            ItemRequest item,
+            Map<String, CategoryDTO> attributeCategoryMap,
+            Map<Long, Map<String, String>> attrErrors
+    ) {
+        Map<String, List<Object>> groupedAttrs = new HashMap<>();
+        if (ObjectUtils.isEmpty(item.getAttributes())) return groupedAttrs;
+
+        for (ItemAttributeRequest attr : item.getAttributes()) {
+            Long attrId = attr.getId();
+            if (attrId == null) {
+                attrId = SnowflakeId.getInstance().nextId();
+                attr.setId(attrId);
+            }
+
+            // Validate code
+            String code = StringUtils.trimToNull(attr.getCode());
+            if (code == null) {
+                addAttrError(attrErrors, attrId, "attributeCode",
+                        getMessage(ValidationCode.item_validate_required_attribute));
+                continue;
+            }
+
+            CategoryDTO category = attributeCategoryMap.get(code);
+            if (category == null) {
+                addAttrError(attrErrors, attrId, "attributeCode",
+                        getMessage(ValidationCode.item_validate_not_found_attribute));
+                continue;
+            }
+
+            // Validate value
+            String rawValue = StringUtils.trimToNull(attr.getValue());
+            if (rawValue == null) continue;
+
+            String dataType = getDataType(category);
+            String[] parts = rawValue.split(ApplicationConstants.Symbol.SEMICOLON.getValue());
+
+            List<Object> values = new ArrayList<>();
+
+            for (String part : parts) {
+                if (part == null) continue;
+
+                String v = part.trim();
+                if (v.isEmpty()) continue;
+
+                try {
+                    if (ApplicationConstants.DataType.NUMBER.name().equalsIgnoreCase(dataType)) {
+                        values.add(new BigDecimal(v));
+                    } else {
+                        values.add(v);
+                    }
+                } catch (Exception e) {
+                    addAttrError(attrErrors, attrId, "attributeValue", getMessage(ValidationCode.invalid_data_type, dataType));
+                }
+            }
+
+            if (!values.isEmpty()) {
+                groupedAttrs.put(code, values);
+            }
+        }
+
+        return groupedAttrs;
+    }
+
+    private void processItemAttributes(
+            RequestContext context,
+            Item item,
+            Map<String, List<Object>> groupedAttrs,
+            Map<Long, List<ItemAttribute>> existAttrMap,
+            Map<String, CategoryDTO> attributeCategoryMap,
+            boolean update,
+            List<ItemAttribute> attributeList
+    ) {
+        List<ItemAttribute> existingAttrs = existAttrMap.getOrDefault(item.getId(), Collections.emptyList());
+
+        Map<String, ItemAttribute> existAttrByCode = new HashMap<>();
+        for (ItemAttribute attr : existingAttrs) {
+            if (attr.getCode() != null) {
+                existAttrByCode.put(attr.getCode().toUpperCase(), attr);
+            }
+        }
+
+        for (Map.Entry<String, List<Object>> entry : groupedAttrs.entrySet()) {
+            String code = entry.getKey();
+            List<Object> values = entry.getValue();
+
+            CategoryDTO category = attributeCategoryMap.get(code);
+            String dataType = getDataType(category);
+
+            ItemAttribute existAttr = existAttrByCode.get(code);
+
+            // Update va merge
+            if (update && existAttr != null) {
+
+                List<Object> oldValues = Optional.ofNullable(existAttr.getValues())
+                        .orElse(new ArrayList<>());
+
+                Set<Object> merged = new LinkedHashSet<>();
+
+                // old
+                for (Object v : oldValues) {
+                    merged.add(normalizeValue(v, dataType));
+                }
+
+                // new
+                for (Object v : values) {
+                    merged.add(normalizeValue(v, dataType));
+                }
+
+                existAttr.setValues(new ArrayList<>(merged));
+                existAttr.setDataType(ConditionConstants.DataType.valueOf(dataType));
+                existAttr.setModifiedDate(context.getRequestTime());
+                existAttr.setUpdateBy(context.getRequester());
+
+                attributeList.add(existAttr);
+            } else {
+                // Insert moi
+                attributeList.add(ItemAttribute.builder()
+                        .id(SnowflakeId.getInstance().nextId())
+                        .itemId(item.getId())
+                        .code(code)
+                        .name(category.getName())
+                        .dataType(ConditionConstants.DataType.valueOf(dataType))
+                        .values(values)
+                        .companyId(context.getCompanyId())
+                        .createBy(context.getRequester())
+                        .createDate(context.getRequestTime())
+                        .updateBy(context.getRequester())
+                        .modifiedDate(context.getRequestTime())
+                        .status(ApplicationConstants.STATUS_ACTIVE)
+                        .build());
+            }
+        }
+    }
+
+    private Object normalizeValue(Object value, String dataType) {
+        if (value == null) return null;
+
+        if (ApplicationConstants.DataType.NUMBER.name().equalsIgnoreCase(dataType)) {
+            return new BigDecimal(value.toString());
+        }
+
+        return value.toString().trim();
+    }
+
+    private String getDataType(CategoryDTO category) {
+        if (category.getProps() == null) return ApplicationConstants.DataType.STRING.name();
+        Object dt = category.getProps().get("dataType");
+        return dt == null ? ApplicationConstants.DataType.STRING.name() : dt.toString();
+    }
+
+    private void addAttrError(
+            Map<Long, Map<String, String>> attrErrors,
+            Long attrId,
+            String field,
+            String message
+    ) {
+        attrErrors
+                .computeIfAbsent(attrId, k -> new HashMap<>())
+                .put(field, message);
+    }
+
+    private String getMessage(ValidationCode code, Object... args) {
+        return MessageContext.getMessage(code.getMsg(), args);
+    }
+
+    private void validate(RequestContext context, ItemRequest request, Item entity) {
+        validateCategories(context, request);
+        validateBase(request);
+
+        if (ObjectUtils.isNotEmpty(entity)) {
+            if (!Objects.equals(entity.getCode(), request.getCode())) {
+                throw new BusinessException(ValidationCode.item_validate_not_change_code);
+            }
+            if (!Objects.equals(entity.getUnit(), request.getUnit())) {
+                throw new BusinessException(ValidationCode.item_validate_not_change_unit);
+            }
+        }
+    }
+
+    private void validateBase(ItemRequest request) {
+        boolean isAsset = Set.of("asset", "service").contains(request.getItemType());
+
+        String name = request.getName();
+        if (StringUtils.isEmpty(name)) {
+            throw new BusinessException(ValidationCode.item_name_required);
+        } else {
+            name = TextSanitizer.clean(name);
+            request.setName(name);
+        }
+
+        if (StringUtils.isEmpty(request.getUnit())) {
+            throw new BusinessException(ValidationCode.item_unit_required);
+        }
+        /*if (ObjectUtils.isEmpty(request.getAccountId())) {
+            throw new BusinessException(ApplicationConstants.ValidationCode.item_validate_required_account_id);
+        }*/
+
+        if (!isAsset) {
+            /*if (ObjectUtils.isEmpty(request.getShelfLife())) {
+                throw new BusinessException(ApplicationConstants.ValidationCode.item_validate_required_shelf_life);
+            }*/
+            /*if (ObjectUtils.isEmpty(request.getMinOnHand()) || request.getMinOnHand() < 0) {
+                throw new BusinessException(ApplicationConstants.ValidationCode.item_validate_required_min_on_hand);
+            }*/
+            /*if (ObjectUtils.isEmpty(request.getMaxOnHand()) || request.getMaxOnHand() < 0) {
+                throw new BusinessException(ApplicationConstants.ValidationCode.item_validate_required_max_on_hand);
+            }*/
+            if (ObjectUtils.isNotEmpty(request.getMinOnHand())
+                    && ObjectUtils.isNotEmpty(request.getMaxOnHand())
+                    && (request.getMinOnHand() > request.getMaxOnHand())) {
+                throw new BusinessException(ValidationCode.item_validate_equals_min_max_on_hand);
+            }
+            request.setPricingMethod(Optional.ofNullable(request.getPricingMethod()).orElse(ApplicationConstants.PricingMethod.FIFO.name()));
+        }
+    }
+
+    private void validateCategories(RequestContext context, ItemRequest request) {
+        // Validate that referenced categories exist and are active
+        Set<Long> categoryIds = Stream.of(
+                request.getGoodsTypeId(),
+                request.getGoodsGroupId(),
+                request.getGoodsOriginId(),
+                request.getGoodsPropertyId()
+        ).filter(Objects::nonNull).collect(Collectors.toSet());
+
+        if (ObjectUtils.isNotEmpty(categoryIds)) {
+            List<CategoryDTO> categories = categoryService.getByIds(context, categoryIds);
+            Map<Long, CategoryDTO> found = categories.stream().collect(Collectors.toMap(CategoryDTO::getId, c -> c));
+            if (found.containsKey(request.getGoodsTypeId())) {
+                CategoryDTO category = found.get(request.getGoodsTypeId());
+                boolean stock = ApplicationConstants.ItemType.isStock(category.getItemType());
+                /*Boolean stock = ObjectUtils.isNotEmpty(category.getProps())
+                        ? new JsonObject(category.getProps()).getBoolean("stock", false)
+                        : false;*/
+                request.setStock(stock);
+                request.setItemType(category.getItemType());
+            }
+            if (found.containsKey(request.getGoodsGroupId())) {
+                CategoryDTO category = found.get(request.getGoodsGroupId());
+                request.setGoodsGroupCode(category.getCode());
+                request.setAccountId(category.getAccountId());
+                request.setRevenueAccount(category.getRevenueAccount());
+                request.setCogsAccount(category.getCogsAccount());
+            }
+            categoryIds.removeAll(found.keySet());
+
+            if (ObjectUtils.isNotEmpty(categoryIds)) {
+                log.warn("Referenced categories not found: {}", categoryIds);
+                throw new BusinessException(ValidationCode.category_type_required);
+            }
+        }
+    }
+
+    public void validateCategories(RequestContext context, ItemSyncRequest request) {
+        // Validate that referenced categories exist and are active
+        Set<Long> categoryIds = Stream.of(
+                request.getGoodsTypeId(),
+                request.getGoodsGroupId()
+        ).filter(Objects::nonNull).collect(Collectors.toSet());
+
+        if (!categoryIds.isEmpty()) {
+            List<CategoryDTO> categories = categoryService.getByIds(context, categoryIds);
+            Map<Long, CategoryDTO> found = categories.stream().collect(Collectors.toMap(CategoryDTO::getId, c -> c));
+            if (found.containsKey(request.getGoodsTypeId())) {
+                CategoryDTO category = found.get(request.getGoodsTypeId());
+                Boolean stock = ObjectUtils.isNotEmpty(category.getProps())
+                        ? new JsonObject(category.getProps()).getBoolean("stock", false)
+                        : false;
+                request.setStock(stock);
+            }
+            categoryIds.removeAll(found.keySet());
+            if (!categoryIds.isEmpty()) {
+                log.warn("Referenced categories not found: {}", categoryIds);
+                throw new BusinessException(ValidationCode.category_type_required);
+            }
+        }
+    }
+
+    private void checkCodeExists(RequestContext context, ItemRequest request) {
+        itemRepo.findByCompanyIdAndCode(context.getCompanyId(), request.getCode())
+                .ifPresent(item -> {
+                    throw new BusinessException(ValidationCode.item_code_exists);
+                });
+    }
+
+    @Transactional
+    public void updateStockByGoodsType(RequestContext context,
+                                       Category category) {
+        if (ObjectUtils.isEmpty(category)) return;
+
+        // Chi xu ly cho goods-type + item
+        if (!"goods-type".equalsIgnoreCase(category.getType())) {
+            return;
+        }
+
+        /*boolean stock = Optional.ofNullable(category.getProps())
+                .map(p -> p.get("stock"))
+                .filter(Boolean.class::isInstance)
+                .map(Boolean.class::cast)
+                .orElse(false);*/
+
+        // Khong phai item → luon false
+        boolean stock = ApplicationConstants.ItemType.isStock(category.getItemType());
+
+        try (Stream<Item> stream =
+                     itemRepo.findItemByGoodsTypeId(context.getCompanyId(), category.getId())) {
+
+            List<Item> items = stream
+                    .peek(item -> {
+                        item.setStock(stock);
+                        item.setUpdateBy(context.getRequester());
+                        item.setModifiedDate(Instant.now());
+                    })
+                    .toList();
+
+            if (ObjectUtils.isEmpty(items)) return;
+
+            Set<Long> goodsGroupIds = items.stream()
+                    .map(Item::getGoodsGroupId)
+                    .filter(Objects::nonNull)
+                    .collect(Collectors.toSet());
+
+            Set<Long> itemIds = items.stream()
+                    .map(Item::getId)
+                    .filter(Objects::nonNull)
+                    .collect(Collectors.toSet());
+
+            Map<Long, List<ItemExchangeDTO>> exchangeByItemId =
+                    itemExchangeRepo
+                            .getItemExchangeDTOByIds(context.getCompanyId(), itemIds)
+                            .collect(Collectors.groupingBy(ItemExchangeDTO::getItemId));
+
+            Map<Long, CategoryDTO> goodsGroupByMap =
+                    goodsGroupIds.isEmpty()
+                            ? Map.of()
+                            : categoryService.findByIds(context, goodsGroupIds)
+                            .collect(Collectors.toMap(
+                                    CategoryDTO::getId,
+                                    Function.identity()
+                            ));
+
+            if (ObjectUtils.isNotEmpty(items)) {
+                items = itemRepo.saveAll(items);
+
+                // Gan vao cache
+                List<ItemDTO> itemDTOs = items.stream().map(item -> {
+                    ItemDTO itemDTO = item.toItemDto();
+                    itemDTO.setItemType(category.getItemType());
+
+                    CategoryDTO goodGroup = goodsGroupByMap.get(item.getGoodsGroupId());
+                    if (ObjectUtils.isNotEmpty(goodGroup)) {
+                        itemDTO.setGoodsGroupCode(goodGroup.getCode());
+                        itemDTO.setAccountId(goodGroup.getAccountId());
+                        itemDTO.setRevenueAccount(goodGroup.getRevenueAccount());
+                        itemDTO.setCogsAccount(goodGroup.getCogsAccount());
+                    }
+
+                    List<ItemExchangeDTO> exchangeDTOs = exchangeByItemId.get(item.getId());
+                    if (ObjectUtils.isNotEmpty(exchangeDTOs)) {
+                        itemDTO.setExchanges(exchangeDTOs);
+                    }
+
+                    return itemDTO;
+                }).toList();
+                itemClient.putCache(context, itemDTOs);
+            }
+        }
+    }
+
+    @Transactional
+    public void updateAccountByGoodsGroup(RequestContext context,
+                                          Category category) {
+        if (ObjectUtils.isEmpty(category)) return;
+
+        // Chi xu ly cho goods-group + item
+        if (!"goods-group".equalsIgnoreCase(category.getType())) {
+            return;
+        }
+
+        try (Stream<Item> stream =
+                     itemRepo.findItemByGoodsGroupId(context.getCompanyId(), category.getId())) {
+
+            List<ItemDTO> cacheItems = itemClient.getByIds(
+                    context,
+                    stream.map(Item::getId).filter(Objects::nonNull).collect(Collectors.toSet())
+            );
+
+            if (ObjectUtils.isNotEmpty(cacheItems)) {
+                // Gan vao cache
+                List<ItemDTO> itemDTOs = cacheItems.stream().peek(item -> {
+                    item.setAccountId(category.getAccountId());
+                    item.setRevenueAccount(category.getRevenueAccount());
+                    item.setCogsAccount(category.getCogsAccount());
+
+                }).toList();
+                itemClient.putCache(context, itemDTOs);
+            }
+        }
+    }
+
+// =============== Event Publishing ===============
+
+    private void sendItemEvent(RequestContext context, Item item, String action) {
+        try {
+            EventRequest<Map<String, Object>> eventRequest = new EventRequest<>();
+            Map<String, Object> payload = new HashMap<>();
+            // Convert item to map
+            Map<String, Object> itemInfo = MapUtils.toMap(item);
+            payload.put("item", itemInfo);
+            payload.put("action", action);
+            payload.put("entity", "item");
+            payload.put("uid", item.getCreateBy() != null ? item.getCreateBy() : "system");
+
+            eventRequest.setPayload(payload);
+            eventRequest.setCompanyId(context.getCompanyId());
+            eventRequest.setEvent("sync-entity");
+            // Publish event
+            StaticContextAccessor.getBean(EventPublish.class).publish("md-service", context.getCompanyId(), eventRequest);
+            log.debug("Published item event: {} for item: {}", action, item.getId());
+        } catch (Exception e) {
+            log.error("Failed to send item event for item: {}", item.getId(), e);
+            // Don't throw exception - event publishing should not break main flow
+        }
+    }
+
+    /**
+     * update standCost ItemSite
+     *
+     * @param context
+     * @param requests
+     */
+    public void updateItemCost(RequestContext context, List<ItemCostRequest> requests) {
+        if (requests == null || requests.isEmpty()) {
+            log.warn("No cost update requests provided");
+            return;
+        }
+        Integer batchSize = 1000;
+        TenantManager tenantManager = StaticContextAccessor.getBean(TenantManager.class);
+        Connection connection = null;
+        try {
+            // Set tenant context
+            tenantManager.setCurrentTenant(context.getCompanyId().toString());
+            connection = DataSourceUtils.getConnection(tenantManager.getCurrentDataSource());
+            connection.setAutoCommit(false);
+            log.info("Starting batch update cost for {} items", requests.size());
+            itemSiteCustomRepo.batchUpdateCostWithCommit(connection, context, requests, batchSize);
+            connection.commit();
+            log.info("Successfully updated cost for {} items", requests.size());
+        } catch (Exception e) {
+            log.error("Failed to update ItemSite cost", e);
+
+            // Rollback on error
+            if (connection != null) {
+                try {
+                    connection.rollback();
+                    log.info("Transaction rolled back");
+                } catch (Exception rollbackEx) {
+                    log.error("Failed to rollback transaction", rollbackEx);
+                }
+            }
+
+            throw new BusinessException("Failed to update ItemSite cost: " + e.getMessage());
+
+        } finally {
+            // Release connection
+            if (connection != null) {
+                DataSourceUtils.releaseConnection(connection, tenantManager.getCurrentDataSource());
+            }
+        }
+    }
+
+    /**
+     * Legacy method for backward compatibility
+     *
+     * @deprecated Use generateItemCode instead
+     */
+    @Deprecated
+    public String generateItemCodeWithCategories(RequestContext context, ItemRequest request) {
+        log.warn("Using deprecated method generateItemCodeWithCategories, consider upgrading to new API");
+        return generateItemCode(context, request);
+    }
+
+    public LotTransactionService getLotTransactionService() {
+        return StaticContextAccessor.getBean(LotTransactionService.class);
+    }
+
+
+    public List<ItemDTO> getListBaseItem(RequestContext context, Map<String, Object> params) {
+        return itemRepo.getListBaseItem(context.getCompanyId());
+    }
+
+    @Transactional
+    public long syncCouchDB(Long cid) {
+        // return itemSyncCouchDB.streamSyncFromDatabase(() -> itemRepo.streamAllByCompanyIdForSyncCouchDB(cid), Item.class.getSimpleName(), 100);
+        return 0L;
+    }
+
+    public List<Item> findByWarehouseIdIn(RequestContext context, List<Long> warehouseIds) {
+        List<ItemWarehouse> itemWarehouses = itemWarehouseRepo.getItemWareHouse(context.getCompanyId(), new HashSet<>(warehouseIds));
+        if (itemWarehouses.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Set<Long> itemIds = itemWarehouses.stream().map(ItemWarehouse::getItemId).collect(Collectors.toSet());
+
+        return itemRepo.findAllByCompanyIdAndIdIn(context.getCompanyId(), itemIds);
+    }
+
+}

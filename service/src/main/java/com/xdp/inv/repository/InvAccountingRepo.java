@@ -1,0 +1,127 @@
+package com.xdp.inv.repository;
+
+import com.xdp.inv.dto.response.AccountResponse;
+import com.xdp.inv.model.InvAccounting;
+import com.xdp.lib.repo.BaseRepo;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+import org.springframework.stereotype.Repository;
+
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Stream;
+
+@Repository
+public interface InvAccountingRepo extends BaseRepo<InvAccounting, Long> {
+
+    Optional<InvAccounting> findByCompanyIdAndId(Long companyId, Long id);
+    List<InvAccounting> findByCompanyIdAndIdInAndStatus(Long companyId, List<Long> ids, Integer status);
+
+    List<InvAccounting> findByCompanyIdAndInvTransactionId(Long companyId, Long invTransactionId);
+
+    @Query("SELECT acc FROM InvAccounting acc WHERE acc.companyId= :companyId AND acc.invTransactionId = :invTransactionId")
+    Stream<InvAccounting> findByHash(@Param("companyId") Long companyId,
+                                     @Param("invTransactionId") Long invTransactionId);
+
+    @Query("""
+            SELECT acc FROM InvAccounting acc
+            WHERE acc.companyId = :cid
+              AND (acc.invTransactionId IN :invTransactionIds)
+              AND acc.status = 1
+            """)
+    Stream<InvAccounting> getInvAccounting(
+            @Param("cid") Long cid,
+            @Param("invTransactionIds") Set<Long> invTransactionIds
+    );
+
+
+    @Query("""
+                SELECT
+                    acc.id                AS id,
+                    acc.invTransactionId  AS invTransactionId,
+                    acc.accounting        AS accounting,
+                    acc.type              AS type,
+                    acc.amount            AS amount,
+                    trans.itemId          AS itemId,
+                    trans.itemCode        AS itemCode,
+                    trans.sobId           AS sobId,
+                    item.name             AS itemName
+                FROM InvAccounting acc
+                    JOIN InvTransaction trans
+                        ON acc.invTransactionId = trans.id
+                    JOIN Item item
+                        ON item.id = trans.itemId
+                WHERE acc.companyId = :cid
+                  AND trans.invHeaderId = :invHeaderId
+                  AND acc.status = 1
+                GROUP BY
+                    acc.id, acc.invTransactionId, acc.accounting, acc.type,
+                    acc.amount, trans.itemId, trans.itemCode, trans.sobId, item.name
+            """)
+    Stream<AccountResponse> getInvAccountByHeader(
+            @Param("cid") Long cid,
+            @Param("invHeaderId") Long invHeaderId
+    );
+
+    @Query("""
+                SELECT
+                    acc.id                AS id,
+                    acc.invTransactionId  AS invTransactionId,
+                    acc.accounting        AS accounting,
+                    acc.type              AS type,
+                    acc.amount            AS amount,
+                    acc.segmentId         AS segmentId,
+                    trans.itemId          AS itemId,
+                    trans.itemCode        AS itemCode,
+                    trans.sobId           AS sobId,
+                    item.name             AS itemName
+                FROM InvAccounting acc
+                    JOIN InvTransaction trans
+                        ON acc.invTransactionId = trans.id
+                    JOIN Item item
+                        ON item.id = trans.itemId
+                WHERE acc.companyId = :cid
+                  AND (acc.invTransactionId IN :transactionIds)
+                  AND acc.status = 1
+            """)
+    Stream<AccountResponse> getInvAccountByTransactionIds(
+            @Param("cid") Long cid,
+            @Param("transactionIds") Set<Long> transactionIds
+    );
+
+    @Query("""
+                SELECT
+                    acc.id                AS id,
+                    acc.invTransactionId  AS invTransactionId,
+                    acc.accounting        AS accounting,
+                    acc.type              AS type,
+                    acc.refType           AS refType,
+                    acc.amount            AS amount,
+                    trans.itemId          AS itemId,
+                    trans.itemCode        AS itemCode,
+                    trans.sobId           AS sobId,
+                    item.name             AS itemName
+                FROM InvAccounting acc
+                    JOIN InvTransaction trans
+                        ON acc.invTransactionId = trans.id
+                    JOIN Item item
+                        ON item.id = trans.itemId
+                WHERE acc.companyId = :cid
+                  AND trans.invHeaderId = :invHeaderId
+                  AND ('#' = :refType OR acc.refType = :refType)
+                  AND acc.status = 1
+                GROUP BY
+                    acc.id, acc.invTransactionId, acc.accounting, acc.type, acc.refType,
+                    acc.amount, trans.itemId, trans.itemCode, trans.sobId, item.name
+            """)
+    Stream<AccountResponse> getInvAccountBy(
+            @Param("cid") Long cid,
+            @Param("invHeaderId") Long invHeaderId,
+            @Param("refType") String refType
+    );
+
+
+    void deleteByCompanyIdAndInvTransactionIdIn(Long cid, Set<Long> invTransactionIds);
+
+}

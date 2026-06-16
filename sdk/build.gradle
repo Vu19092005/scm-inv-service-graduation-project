@@ -1,0 +1,58 @@
+version '4.0.0'
+apply plugin: 'maven-publish'
+
+dependencies {
+    // Lib Core
+    implementation "com.xdp:md-sdk"
+    implementation "com.xdp:notice-share"
+    implementation "com.xdp:ns-cache"
+    implementation "com.xdp:ns-kafka"
+    implementation "com.xdp:ns-lib"
+    implementation "com.xdp:ns-utils"
+    implementation "com.xdp:user-share"
+    // Lib Business
+    // Lib System
+    implementation "org.springframework.boot:spring-boot-starter-data-jpa"
+    implementation "org.apache.httpcomponents.client5:httpclient5"
+    // OpenAPI
+    implementation 'org.springdoc:springdoc-openapi-starter-webmvc-ui'
+}
+
+publishing {
+    publications {
+        maven(MavenPublication) {
+            groupId = 'com.xdp'
+            artifactId = 'scm-inv-sdk'
+            version = project.version
+
+            from components.java
+
+            versionMapping {
+                usage('java-api') {
+                    fromResolutionOf('runtimeClasspath')
+                }
+                usage('java-runtime') {
+                    fromResolutionResult()
+                }
+            }
+        }
+    }
+    repositories {
+        maven {
+            url "http://oss.xdp.vn/repository/maven-releases/"
+            allowInsecureProtocol = true
+            credentials {
+                username 'ndu6'
+                password 'Nzp5ekwXTScGdVKThTNgL44DnUJnUNez'
+            }
+        }
+    }
+}
+
+tasks.withType(JavaCompile) {
+    options.compilerArgs << "-parameters"
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}

@@ -1,0 +1,358 @@
+package com.xdp.inv.handler.sync_calculation.gr;
+
+import com.xdp.inv.handler.ref_usage.RefUsagePoProcessor;
+import com.xdp.inv.handler.sync_calculation.AbstractCalculationHandler;
+import com.xdp.inv.handler.sync_calculation.CalculationHandler;
+import com.xdp.inv.handler.sync_calculation.CalculationResult;
+import com.xdp.inv.handler.sync_calculation.common.CalculationBusiness;
+import com.xdp.inv.handler.sync_calculation.common.CalculationValidator;
+import com.xdp.inv.utils.ValidateUtils;
+import com.xdp.lib.dto.RequestContext;
+import com.xdp.scm_inv.sdk.dto.*;
+import com.xdp.scm_inv.sdk.dto.request.HeaderRequest;
+import com.xdp.scm_inv.sdk.utils.ApplicationConstants;
+import com.xdp.scm_inv.sdk.utils.ApplicationConstants.GenCodeType;
+import com.xdp.scm_po.sdk.dto.RefUsagePoDTO;
+import jakarta.transaction.Transactional;
+import lombok.experimental.FieldDefaults;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.ObjectUtils;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Component;
+
+import java.math.BigDecimal;
+import java.math.MathContext;
+import java.sql.Connection;
+import java.util.*;
+import java.util.stream.Collectors;
+
+/**
+ * GR - Goods Receive: Nhap hang
+ * Khi phe duyet:
+ * - Tinh toan lai So luong hang theo Don vi tinh tren tung Warehouse (ItemWarehouse)
+ * - Tinh toan lai gia cua Item tren ItemSite theo pricing method (AVG, FIFO, LIFO , FEFO)
+ * - Phan nay chi tinh AVG (Gia trung binh)
+ */
+@Component
+@Slf4j
+@FieldDefaults(level = lombok.AccessLevel.PRIVATE)
+public class GRCalculationHandler
+        extends AbstractCalculationHandler
+        implements CalculationHandler<InvHeaderDTO> {
+
+    @Autowired
+    private RefUsagePoProcessor refUsagePoProcessor;
+
+    @Override
+    public String getType() {
+        return ApplicationConstants.TransactionType.GR.name();
+    }
+
+    @Override
+    @Transactional
+    public Map<String, Object> calculate(RequestContext context, Integer prevStatus, InvHeaderDTO header, boolean isThrow) {
+        Map<String, Object> validate = CalculationValidator.validate(
+                header, prevStatus, getType(), checkApprovedStatuses, isThrow
+        );
+
+        List<InvTransactionDTO> transactions = invTransactionRepo
+                .getInvTransactionDTOsBy(context.getCompanyId(), header.getId(), true)
+                .toList();
+
+        CalculationResult result = CalculationResult.builder()
+                .validate(validate)
+                .invTransactions(transactions)
+                .build();
+
+        // Xu ly tinh toan du lieu
+        processCalculation(context, header, result, false, isThrow);
+
+        validate = result.getValidate();
+
+        if ("error".equals(validate.get("status"))) return validate;
+
+        // Save
+        super.saveBatchAll(context, header, result, false);
+
+        return validate;
+    }
+
+    @Override
+    @Transactional
+    public Map<String, Object> calculateSync(RequestContext context, HeaderRequest request, boolean isThrow) {
+        if (ObjectUtils.isEmpty(request)) return null;
+
+        InvHeaderDTO header = request.getHeader();
+        List<InvTransactionDTO> invTransactions = request.getInvTransactions();
+        List<InvAccountingDTO> invAccountings = request.getInvAccountings();
+
+        Map<String, Object> validate = CalculationValidator.validate(
+                header, ApplicationConstants.STATUS_NEW, getType(), checkApprovedStatuses, isThrow
+        );
+
+        CalculationResult result = CalculationResult.builder()
+                .validate(validate)
+                .invTransactions(invTransactions)
+                .invAccountings(invAccountings)
+                .build();
+
+        // Xu ly tinh toan du lieu
+        processCalculation(context, header, result, true, isThrow);
+
+        validate = result.getValidate();
+
+        if ("error".equals(validate.get("status"))) return validate;
+
+        super.saveBatchAll(context, header, result, true);
+
+        return validate;
+    }
+
+    private void processCalculation(
+            RequestContext context,
+            InvHeaderDTO header,
+            CalculationResult result,
+            boolean isSync,
+            boolean isThrow
+    ) {
+        if (ObjectUtils.isEmpty(result)) {
+            return;
+        }
+
+        Map<String, Object> validate = result.getValidate();
+        List<InvTransactionDTO> invTransactions = result.getInvTransactions();
+
+        if (ObjectUtils.isEmpty(invTransactions)) {
+            ValidateUtils.handleError(validate, ApplicationConstants.ValidationCode.not_found_data, isThrow);
+            result.setValidate(validate);
+            return;
+        }
+
+        // Cau hinh theo Hang hoa hoac Nha may
+        boolean isCompany = configService.isCompany(context);
+
+        List<ItemWarehouseHistoryDTO> processItemWarehouseHistories = new ArrayList<>();
+        List<ItemSiteDTO> processItemSites = new ArrayList<>();
+        List<ItemSiteHistoryDTO> processItemSiteHistories = new ArrayList<>();
+        List<LotMasterDTO> processLotMasters = new ArrayList<>();
+        List<LotHistoryDTO> processLotHistories = new ArrayList<>();
+        Map<String, Double> totalAvailableByMap = new HashMap<>();
+
+        Set<Long> siteIds = new HashSet<>();
+        Set<Long> warehouseIds = new HashSet<>();
+        Set<Long> itemIds = new HashSet<>();
+        Set<String> refHeaderCodes = new HashSet<>();
+
+        // Lay danh sach va Map Item tu InvTransaction
+        Map<String, List<InvTransactionDTO>> invTransactionDTOGroupByMap = new HashMap<>();
+        Map<String, InvTransactionDTO> lastInvTransactionDTOByMap = new HashMap<>();
+        Map<String, String> pricingMethodByMap = new HashMap<>();
+        Map<Long, Long> lotWithTransactionByMap = new HashMap<>();
+
+        // Luu y: Tim kiem xong du lieu itemIds se bi xoa di ---> Vi the khong mang itemIds di tim kiem cai khac duoc
+        Set<Long> filterItemIds = invTransactions.stream().filter(Objects::nonNull).map(InvTransactionDTO::getItemId).collect(Collectors.toSet());
+        Map<Long, ItemDTO> itemDTOMap = itemClient.getMapByIds(context, filterItemIds);
+
+        for (InvTransactionDTO tranDTO : invTransactions) {
+            Optional.ofNullable(tranDTO.getRefHeaderCode()).ifPresent(refHeaderCodes::add);
+            Optional.ofNullable(tranDTO.getSiteId()).ifPresent(siteIds::add);
+            Optional.ofNullable(tranDTO.getWarehouseId()).ifPresent(warehouseIds::add);
+            Optional.ofNullable(tranDTO.getItemId()).ifPresent(itemIds::add);
+
+            String lotCode = generateCode(context, Map.of(GenCodeType.ITEM.getValue(), tranDTO.getItemCode()));
+            LotMasterDTO lotMasterDTO = LotMasterDTO.build(header, tranDTO, lotCode);
+
+            // Thong tin hang hoa
+            ItemDTO itemDTO = itemDTOMap.getOrDefault(tranDTO.getItemId(), new ItemDTO());
+            String unitBase = itemDTO.getUnit();
+            String pricingMethod = itemDTO.getPricingMethod();
+
+            if (ObjectUtils.isEmpty(unitBase)) {
+                ValidateUtils.handleError(validate, ApplicationConstants.ValidationCode.item_validate_not_found_unit_base, isThrow);
+                continue;
+            }
+            if (ObjectUtils.isEmpty(pricingMethod)) {
+                ValidateUtils.handleError(validate, ApplicationConstants.ValidationCode.item_validate_not_found_pricing_method, isThrow);
+                continue;
+            }
+
+            if (!Objects.equals(unitBase, tranDTO.getUnit())) {
+                Double baseQuantity = itemExchangeService.convertQuantity(context, tranDTO.getItemId(), tranDTO.getUnit(), unitBase, tranDTO.getQuantity());
+                lotMasterDTO.setQuantity(baseQuantity);
+                lotMasterDTO.setAvailable(baseQuantity);
+                lotMasterDTO.setUnit(unitBase);
+
+                BigDecimal amount = tranDTO.getTotalAmount()
+                        .divide(
+                                BigDecimal.valueOf(baseQuantity),
+                                MathContext.DECIMAL128
+                        );
+
+                lotMasterDTO.setUnitCost(amount.doubleValue());
+                // Gan cho TransactionDTO
+                tranDTO.setUnit(unitBase);
+                tranDTO.setQuantity(baseQuantity);
+                tranDTO.setUnitCost(amount.doubleValue());
+            }
+
+            lotMasterDTO.setInvHeaderId(header.getId());
+            processLotMasters.add(lotMasterDTO);
+            processLotHistories.add(
+                    LotHistoryDTO.buildHistory(
+                            lotMasterDTO, header, tranDTO,
+                            ApplicationConstants.Command.INCREASE.name()
+                    ));
+
+            // Group by unit + itemId + siteId
+            String itemSiteKey = CalculationBusiness.buildKeyItemSite(isCompany, tranDTO);
+
+            // Gom group theo key
+            invTransactionDTOGroupByMap
+                    .computeIfAbsent(itemSiteKey, k -> new ArrayList<>())
+                    .add(tranDTO);
+
+            // Lay pricing method
+            pricingMethodByMap.put(itemSiteKey, pricingMethod);
+
+            // Cap nhap transaction cuoi cung theo ngay
+            lastInvTransactionDTOByMap.put(itemSiteKey, tranDTO);
+
+            // Gan LotId cho Transaction
+            tranDTO.setLotId(lotMasterDTO.getId());
+
+            // Map ID lot voi Transaction
+            lotWithTransactionByMap.put(lotMasterDTO.getId(), tranDTO.getId());
+        }
+
+        // Lay danh sach va Map ItemWarehouse
+        Map<String, ItemWarehouseDTO> itemWareHouseDTOByMap = itemWarehouseService
+                .getItemWarehouseDTOByMap(context, siteIds, warehouseIds, itemIds);
+
+        // Lay danh sach va Map ItemSite
+        Map<String, ItemSiteDTO> itemSiteDTOByMap = itemSiteService.getItemSiteDTOByMap(context, siteIds, itemIds);
+
+        // Xu ly du lieu Tu LotMaster
+        processLotMasters.forEach(dto -> {
+            String itemWarehouseKey = CalculationBusiness.buildKeyItemWarehouse(dto);
+            ItemWarehouseDTO itemWarehouseDTO = ItemWarehouseDTO.buildHistory(
+                    itemWarehouseKey, header,
+                    dto, lotWithTransactionByMap, itemWareHouseDTOByMap,
+                    processItemWarehouseHistories, false
+            );
+            itemWareHouseDTOByMap.put(itemWarehouseKey, itemWarehouseDTO);
+
+            String itemSiteKey = CalculationBusiness.buildKeyItemSite(isCompany, dto);
+            double newAvailable = Optional.ofNullable(dto.getAvailable()).orElse(0D);
+            totalAvailableByMap.merge(itemSiteKey, newAvailable, Double::sum);
+        });
+
+        // Du lieu ItemWarehouse can xu ly
+        List<ItemWarehouseDTO> processItemWarehouses = new ArrayList<>(itemWareHouseDTOByMap.values());
+
+        // Xu ly InvTransaction de tinh gia trung binh
+        invTransactionDTOGroupByMap.forEach((itemSiteKey, list) -> {
+            ItemSiteDTO itemSiteDTO = CalculationBusiness.processItemSiteForGR(
+                    context,
+                    header,
+                    itemSiteKey,
+                    itemSiteDTOByMap,
+                    totalAvailableByMap,
+                    pricingMethodByMap,
+                    lastInvTransactionDTOByMap,
+                    list,
+                    processItemSiteHistories
+            );
+            processItemSites.add(itemSiteDTO);
+        });
+
+        boolean isError = validate.get("status").equals("error");
+        if (isError) {
+            result.setValidate(validate);
+            return;
+        }
+
+        result.setValidate(validate);
+        result.setItemWarehouses(processItemWarehouses);
+        result.setItemWarehouseHistories(processItemWarehouseHistories);
+        result.setItemSites(processItemSites);
+        result.setItemSiteHistories(processItemSiteHistories);
+        result.setLots(processLotMasters);
+        result.setLotHistories(processLotHistories);
+        result.setInvTransactions(invTransactions);
+        result.setRefHeaderCodes(refHeaderCodes);
+    }
+
+    private void processQuantityGRPO(
+            RequestContext context,
+            InvHeaderDTO headerDTO,
+            List<InvTransactionDTO> DTOs
+    ) {
+        processRefUsage(
+                context,
+                headerDTO,
+                DTOs,
+                ApplicationConstants.Application.scm_po_service,
+                this::validRefUsage,
+                this::buildGRPORefUsage,
+                refUsagePoProcessor,
+                false
+        );
+    }
+
+    private RefUsagePoDTO buildGRPORefUsage(InvTransactionDTO dto) {
+        return RefUsagePoDTO.builder()
+                // Nguon du lieu
+                .sourceType(ApplicationConstants.TransactionType.GR.getValue())
+                .sourceCode(dto.getRefHeaderCode())
+                .sourceTransId(dto.getRefId())
+                // Dich du lieu
+                .targetType(ApplicationConstants.TransactionType.INV_GR.getValue())
+                .targetCode(dto.getHeaderCode())
+                .targetTransId(dto.getId())
+                .targetItemId(dto.getItemId())
+                // Thong tin du lieu Dich
+                .quantity(dto.getQuantity())
+                .unit(dto.getUnit())
+                .build();
+    }
+
+    @Override
+    public void saveBatchOptionAll(
+            Connection connection,
+            RequestContext context,
+            InvHeaderDTO header,
+            CalculationResult rs,
+            boolean isSync
+    ) {
+        // Luu du lieu Ton kho
+        itemWarehouseCustomRepo.processSaveAll(connection, context, rs.getItemWarehouses());
+
+        if (isSync) {
+            // Luu du lieu Giao dich
+            invTransactionCustomRepo.processSaveAll(connection, context, rs.getInvTransactions());
+
+            // Luu di lieu Tai khoan
+            invAccountingCustomRepo.processSaveAll(connection, context, rs.getInvAccountings());
+
+            // Tong tien
+            BigDecimal totalAmount = rs.getInvTransactions().stream()
+                    .map(InvTransactionDTO::getTotalAmount)
+                    .filter(Objects::nonNull)
+                    .reduce(BigDecimal.ZERO, BigDecimal::add);
+            header.setTotalAmount(totalAmount.doubleValue());
+
+            // Luu du lieu Phieu
+            invHeaderCustomRepo.processSave(connection, context, header);
+        } else {
+            // Cap nhap lai Lot cho Giao dich
+            invTransactionCustomRepo.processUpdateByLot(connection, context, rs.getInvTransactions());
+
+            // Cap nhap trang thai Phieu
+            invHeaderCustomRepo.updateStatus(connection, context, header);
+        }
+
+        // Luu du lieu ghi nhan So luong
+        processQuantityGRPO(context, header, rs.getInvTransactions());
+    }
+
+}

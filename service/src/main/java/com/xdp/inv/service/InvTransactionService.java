@@ -1,0 +1,381 @@
+package com.xdp.inv.service;
+
+import com.xdp.inv.dto.response.InvTransactionResponse;
+import com.xdp.inv.dto.response.ItemTransactionResponse;
+import com.xdp.inv.dto.response.PickItem;
+import com.xdp.inv.handler.transaction.TransactionProcessor;
+import com.xdp.inv.model.InvAccounting;
+import com.xdp.inv.model.InvHeader;
+import com.xdp.inv.model.InvTransaction;
+import com.xdp.inv.model.LotMaster;
+import com.xdp.inv.repository.InvTransactionRepo;
+import com.xdp.inv.repository.LotTransactionRepo;
+import com.xdp.inv.utils.ValidateUtils;
+import com.xdp.lib.dto.RequestContext;
+import com.xdp.lib.exceptions.BusinessException;
+import com.xdp.lib.exceptions.EntityNotFoundException;
+import com.xdp.lib.utils.StaticContextAccessor;
+import com.xdp.scm_inv.sdk.dto.*;
+import com.xdp.scm_inv.sdk.dto.request.TransactionRequest;
+import com.xdp.scm_inv.sdk.dto.response.InfoResponse;
+import com.xdp.scm_inv.sdk.dto.response.QuantitySummaryResponse;
+import com.xdp.scm_inv.sdk.dto.search.BasicSearch;
+import com.xdp.scm_inv.sdk.utils.ApplicationConstants;
+import com.xdp.scm_inv.sdk.utils.StringUtils;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.ObjectUtils;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.math.MathContext;
+import java.util.*;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+
+import static com.xdp.scm_inv.sdk.utils.ApplicationConstants.STATUS_NEW;
+import static com.xdp.scm_inv.sdk.utils.ApplicationConstants.ValidationCode;
+
+@Service
+@Slf4j
+public class InvTransactionService {
+
+    @Autowired
+    private LotTransactionRepo lotTransactionRepo;
+
+    @Autowired
+    private InvTransactionRepo invTransactionRepo;
+
+    @Autowired
+    private InvAccountingService invAccountingService;
+
+    @Autowired
+    SiteService siteService;
+
+    @Autowired
+    private ConfigService configService;
+
+    private InvHeaderService getInvHeaderService() {
+        return StaticContextAccessor.getBean(InvHeaderService.class);
+    }
+
+    private TransactionProcessor getTransactionProcessor() {
+        return StaticContextAccessor.getBean(TransactionProcessor.class);
+    }
+
+    private LotService getLotService() {
+        return StaticContextAccessor.getBean(LotService.class);
+    }
+
+    public InfoResponse processSave(RequestContext context, Long invHeaderId,
+                                    TransactionRequest<InvTransactionDTO> request
+    ) {
+        InvHeader invHeader = getInvHeaderService().findById(context, invHeaderId);
+
+        // Chi xoa duoc khi Header o trang thai MOI
+        if (!Objects.equals(invHeader.getStatus(), STATUS_NEW)) {
+            return InfoResponse.builder().build();
+        }
+
+        boolean isCancelDocument = ValidateUtils.isCancelDocument(invHeader.getTransaction(), invHeader.getRefType());
+        if (isCancelDocument) {
+            throw new BusinessException(ValidationCode.inv_header_validate_not_action_transaction_cancel_document);
+        }
+
+        Long invHeaderSiteId = invHeader.getSiteId();
+        if (ObjectUtils.isEmpty(invHeaderSiteId)) {
+            throw new BusinessException(ApplicationConstants.ValidationCode.inv_header_validate_required_site_id);
+        }
+
+        // Kiem tra ton tai SiteId va Cau hinh kho
+        String configWarehouse = siteService.getConfigWarehouse(context, invHeaderSiteId);
+        request.setConfigWarehouse(configWarehouse);
+
+        String transType = invHeader.getTransType().toUpperCase(Locale.ROOT);
+
+        // Xu ly luu du lieu
+        Map<Long, List<InfoMessageDTO>> infoMessages = getTransactionProcessor().process(context, transType, invHeader, request);
+
+        InfoResponse response = InfoResponse.builder().build();
+        if (ObjectUtils.isNotEmpty(infoMessages)) {
+            response.setError(true);
+            response.setInfoMessages(infoMessages);
+        }
+
+        return response;
+    }
+
+    @Transactional
+    public void saveAll(List<InvTransaction> transactions) {
+        invTransactionRepo.saveAll(transactions);
+    }
+
+    public AdjustTransactionDTO calculateAdjust(
+            RequestContext context,
+            AdjustTransactionDTO dto
+    ) {
+        if (ObjectUtils.isEmpty(dto)) {
+            throw new BusinessException(ValidationCode.request_required);
+        }
+
+        String type = dto.getType();
+        if (ObjectUtils.isEmpty(type)) {
+            throw new BusinessException(ValidationCode.type_required);
+        }
+
+        Long lotId = dto.getLotId();
+        if (ObjectUtils.isNotEmpty(dto.getLotId())) {
+            LotMaster lotMaster = getLotService().getLotById(context, lotId);
+            dto.setLotAvailable(lotMaster.getAvailable());
+            dto.setLotUnitCost(BigDecimal.valueOf(lotMaster.getUnitCost()));
+        }
+
+        // Lay adjustType tu transaction
+        String adjustType = ApplicationConstants.AdjustmentType.fromCode(type)
+                .map(value -> value == ApplicationConstants.AdjustmentType.ADJ_IN
+                        ? ApplicationConstants.Command.INCREASE.name()
+                        : ApplicationConstants.Command.DECREASE.name())
+                .orElse(StringUtils.EMPTY);
+
+        // Dieu chinh Tang/Giam
+        boolean increase = adjustType.equals(ApplicationConstants.Command.INCREASE.name());
+
+        // Thong tin nhap
+        double inputQuantity = Optional.ofNullable(dto.getQuantity()).orElse(0.0);
+        BigDecimal inputUnitCost = Optional.ofNullable(dto.getUnitCost()).orElse(BigDecimal.ZERO);
+
+        // Thong tin lo
+        double lotAvailable = Optional.ofNullable(dto.getLotAvailable()).orElse(0.0); // So luong ton
+        BigDecimal lotUnitCost = dto.getLotUnitCost(); // Don gia goc
+
+        boolean invalid = (increase && inputUnitCost.compareTo(BigDecimal.ZERO) != 0)
+                ? inputUnitCost.compareTo(lotUnitCost) <= 0   // Tang ---> Phai lon hon
+                : inputUnitCost.compareTo(lotUnitCost) >= 0;  // Giam ---> Phai nho hon
+
+        // Don gia tang phai lon hon don gia goc, don gia giam phai nho hon don gia goc
+        if (invalid) {
+            ApplicationConstants.ValidationCode validationCode = increase
+                    ? ApplicationConstants.ValidationCode.transaction_validate_check_adjust_unit_cost_bigger_origin
+                    : ApplicationConstants.ValidationCode.transaction_validate_check_adjust_unit_cost_smaller_origin;
+
+            throw new BusinessException(validationCode);
+        }
+
+        // Gia tri dieu chinh tu so luong
+        BigDecimal valueAdjustQuantity = lotUnitCost.multiply(BigDecimal.valueOf(inputQuantity));
+
+        // Don gia dieu chinh ---> Neu inputUnitCost = 0 thì thi lay lotUnitCost
+        BigDecimal adjustUnitCost = inputUnitCost.compareTo(BigDecimal.ZERO) == 0 ? lotUnitCost : inputUnitCost;
+
+        // Don gia chenh lech moi
+        BigDecimal newUnitCost = adjustUnitCost.subtract(lotUnitCost).abs();
+
+        // So luong nhap moi
+        double newQuantity = lotAvailable + (inputQuantity * (increase ? 1 : -1));
+
+        // Gia tri dieu chinh
+        BigDecimal adjustDiffAmount = dto.getAdjustDiffAmount();
+        if (ObjectUtils.isNotEmpty(adjustDiffAmount)) {
+            // Don gia sau dieu chinh:
+            // DC Tang: lotUnitCost + (adjustDiffAmount / (lotAvailable + inputQuantity))
+            // DC Giam: lotUnitCost - (adjustDiffAmount / (lotAvailable - inputQuantity))
+
+            // Dieu kien tang giam
+            int adjustFactor = increase ? 1 : -1;
+
+            BigDecimal totalAvailable = BigDecimal.valueOf(lotAvailable)
+                    .add(BigDecimal.valueOf(inputQuantity)
+                            .multiply(BigDecimal.valueOf(adjustFactor)));
+
+            BigDecimal costPerUnit = adjustDiffAmount.divide(totalAvailable, MathContext.DECIMAL128);
+
+            BigDecimal unitCostAfterAdjust =
+                    lotUnitCost.add(costPerUnit.multiply(BigDecimal.valueOf(adjustFactor)));
+
+            dto.setUnitCost(unitCostAfterAdjust);
+        } else {
+            adjustDiffAmount = newUnitCost.multiply(BigDecimal.valueOf(newQuantity)).abs();
+        }
+
+        // Tong gia tri
+        BigDecimal totalAmount = valueAdjustQuantity.add(adjustDiffAmount);
+
+        // Gan vao dto
+        dto.setAdjustDiffAmount(adjustDiffAmount);
+        dto.setTotalAmount(totalAmount);
+
+        return dto;
+    }
+
+    @Transactional(readOnly = true)
+    public InvTransactionResponse getById(RequestContext context, Long id) {
+        InvTransaction invTransaction = invTransactionRepo.findByCompanyIdAndId(context.getCompanyId(), id)
+                .orElseThrow(() -> new EntityNotFoundException(InvTransaction.class, id));
+
+        List<InvAccounting> accounts = invAccountingService.findByItemTransaction(context, invTransaction);
+        InvHeader header = getInvHeaderService().findById(context, invTransaction.getInvHeaderId());
+        List<PickItem> transactions = null;
+        if (header.getTransaction().equals(ApplicationConstants.TransactionType.GI.name())) {
+            // Cau hinh theo Hang hoa hoac Nha may
+            boolean isCompany = configService.isCompany(context);
+            // Get pick item if so
+            transactions = lotTransactionRepo.findReservedByItemAndWarehouseV2(
+                    context.getCompanyId(),
+                    invTransaction.getId(),
+                    invTransaction.getItemId(),
+                    invTransaction.getWarehouseId(),
+                    isCompany
+            );
+        }
+
+        return InvTransactionResponse.of(invTransaction, accounts, transactions);
+    }
+
+    @Transactional(readOnly = true)
+    public Map<Long, InvTransactionDTO> getMapDTOByIds(RequestContext context, Set<Long> ids, Set<Long> ignoreIds) {
+        ignoreIds = ObjectUtils.isNotEmpty(ignoreIds) ? ignoreIds : Set.of(-1L);
+
+        log.info("---> InvTransactionService.getMapDTOByIds() | cid=({}), recordIds=({}), deleteIds=({})", context.getCompanyId(), ids, ignoreIds);
+        return invTransactionRepo.getInvTransactionDTOsBy(context.getCompanyId(), ids, ignoreIds)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toMap(InvTransactionDTO::getId, Function.identity(), (a, b) -> a));
+    }
+
+    @Transactional(readOnly = true)
+    public Map<Long, List<InvTransactionDTO>> getMapDTOByHeaderIds(
+            RequestContext context,
+            Set<Long> headerIds
+    ) {
+        Map<Long, List<LotTransactionDTO>> lotMap =
+                lotTransactionRepo
+                        .findByHeaderIds(context.getCompanyId(), headerIds)
+                        .collect(Collectors.groupingBy(LotTransactionDTO::getInvTransactionId));
+
+        return invTransactionRepo
+                .findByHeaderIds(context.getCompanyId(), headerIds)
+                .peek(inv -> inv.setLotTransactions(lotMap.getOrDefault(inv.getId(), List.of())))
+                .collect(Collectors.groupingBy(InvTransactionDTO::getHeaderId));
+    }
+
+    @Transactional(readOnly = true)
+    public List<InvTransactionDTO> getListDTOByHeaderIds(
+            RequestContext context,
+            Set<Long> headerIds
+    ) {
+        Map<Long, List<LotTransactionDTO>> lotMap =
+                lotTransactionRepo
+                        .findByHeaderIds(context.getCompanyId(), headerIds)
+                        .collect(Collectors.groupingBy(LotTransactionDTO::getInvTransactionId));
+
+        return invTransactionRepo
+                .findByHeaderIds(context.getCompanyId(), headerIds)
+                .peek(inv -> inv.setLotTransactions(lotMap.getOrDefault(inv.getId(), List.of())))
+                .toList();
+    }
+
+    @Transactional(readOnly = true)
+    public List<ItemTransactionResponse> findByInvHeader(RequestContext context, Long invHeader) {
+        return invTransactionRepo.getByInvHeader(context.getCompanyId(), invHeader).toList();
+    }
+
+    @Transactional(readOnly = true)
+    public Map<Long, List<ItemTransactionResponse>> getByHeaders(RequestContext context, Set<Long> invHeaders) {
+        return invTransactionRepo.getByHeaders(context.getCompanyId(), invHeaders).collect(Collectors.groupingBy(ItemTransactionResponse::getInvHeaderId));
+    }
+
+    @Transactional(readOnly = true)
+    public List<InvTransaction> findByItemId(RequestContext context, Long itemId) {
+        return invTransactionRepo.findByCompanyIdAndItemId(context.getCompanyId(), itemId);
+    }
+
+    @Transactional(readOnly = true)
+    public List<InvTransaction> findByHeaderId(RequestContext context, Long headerId) {
+        try (Stream<InvTransaction> stream = invTransactionRepo.findByCompanyIdAndInvHeaderId(context.getCompanyId(), headerId)) {
+            return stream.toList();
+        }
+    }
+
+    @Transactional(readOnly = true)
+    public Page<InvTransaction> getAll(RequestContext context, String keyword, Integer status, Pageable pageable) {
+        return invTransactionRepo.findByCompanyId(context.getCompanyId(), keyword, status, pageable);
+    }
+
+    @Transactional(readOnly = true)
+    public Page<ItemTransactionResponse> getInvHeaderBySearch(RequestContext context, Long invHeader, BasicSearch search, Pageable pageable) {
+        return invTransactionRepo.findByCompanyIdAndInvHeader(context.getCompanyId(), invHeader, search.getKeyword(), search.getStatus(), pageable);
+    }
+
+    @Transactional(readOnly = true)
+    public List<ItemTransactionResponse> getInvHeaderByList(RequestContext context, Long invHeader, BasicSearch search) {
+        return invTransactionRepo.findByCompanyIdAndInvHeader(context.getCompanyId(), invHeader, search.getKeyword(), search.getStatus()).toList();
+    }
+
+    @Transactional(readOnly = true)
+    public List<InvTransactionDTO> getListByRefCode(
+            RequestContext context,
+            BasicSearch search
+    ) {
+        try (Stream<InvTransactionDTO> invStream =
+                     invTransactionRepo.getListByRefCode(context.getCompanyId(), search.getRefCodes(), search.getStatus())) {
+
+            List<InvTransactionDTO> transactions = invStream.toList();
+
+            if (transactions.isEmpty()) {
+                return transactions;
+            }
+
+            Set<Long> transactionIds = transactions.stream()
+                    .map(InvTransactionDTO::getId)
+                    .collect(Collectors.toSet());
+
+            // Du lieu Lot Transaction
+            Map<Long, List<LotTransactionDTO>> lotByTransactionId;
+            try (Stream<LotTransactionDTO> lotStream =
+                         lotTransactionRepo.getLotTransactionBy(context.getCompanyId(), transactionIds)) {
+
+                lotByTransactionId = lotStream
+                        .collect(Collectors.groupingBy(LotTransactionDTO::getInvTransactionId, Collectors.toList()));
+            }
+
+            transactions.forEach(tx -> tx.setLotTransactions(lotByTransactionId.getOrDefault(tx.getId(), Collections.emptyList())));
+
+            return transactions;
+        }
+    }
+
+    @Transactional(readOnly = true)
+    public List<QuantitySummaryDTO> getQuantitySummary(
+            RequestContext context,
+            BasicSearch search
+    ) {
+        try (Stream<QuantitySummaryResponse> stream =
+                     invTransactionRepo.getQuantitySummaryBy(
+                             context.getCompanyId(),
+                             search.getStatus(),
+                             search.getTransaction(),
+                             search.getRefCodes()
+                     )) {
+
+            return stream.map(QuantitySummaryDTO::toDTO).toList();
+        }
+    }
+
+    @Transactional(readOnly = true)
+    public Page<InvTransaction> getAllByItemId(RequestContext context, Long itemId, String keyword, Integer status, Pageable pageable) {
+        return invTransactionRepo.findByCompanyIdAndItemId(context.getCompanyId(), itemId, keyword, status, pageable);
+    }
+
+    @Transactional(readOnly = true)
+    public List<ItemTransactionResponse> findByInvoiceNo(RequestContext context, String invoiceNo) {
+        InvHeader invHeader = getInvHeaderService().findByInvoiceNo(context, invoiceNo);
+        if (invHeader.getId() == null) {
+            return Collections.emptyList();
+        }
+        return invTransactionRepo.getByInvHeader(context.getCompanyId(), invHeader.getId()).toList();
+    }
+
+}

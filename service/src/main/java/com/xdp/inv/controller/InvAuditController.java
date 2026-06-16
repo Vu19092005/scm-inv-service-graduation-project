@@ -1,0 +1,298 @@
+package com.xdp.inv.controller;
+
+import com.xdp.inv.dto.request.AuditDetailRequest;
+import com.xdp.inv.dto.request.AuditQuantityRequest;
+import com.xdp.inv.dto.request.InvAuditRequest;
+import com.xdp.inv.dto.response.InvAuditResponse;
+import com.xdp.inv.dto.search.InvAuditDetailSearch;
+import com.xdp.inv.dto.search.InvAuditSearch;
+import com.xdp.inv.service.InvAuditService;
+import com.xdp.inv.utils.ApplicationPermission;
+import com.xdp.lib.annotation.ActionMapping;
+import com.xdp.lib.dto.RequestContext;
+import com.xdp.lib.utils.ResponseUtils;
+import com.xdp.policy.utils.Permission;
+import com.xdp.scm_inv.sdk.dto.request.WorkflowRequest;
+import io.swagger.v3.oas.annotations.Parameter;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+@RestController
+@RequestMapping("/audit")
+@RequiredArgsConstructor
+@Slf4j
+public class InvAuditController {
+
+    private final InvAuditService invAuditService;
+
+    /**
+     * Tạo mới InvStatistic
+     */
+    @PostMapping
+    @ActionMapping(action = ApplicationPermission.CREATE)
+    public ResponseEntity<?> create(
+            @RequestHeader(value = "cid", defaultValue = "0") Long companyId,
+            @RequestHeader("uid") String requester,
+            @RequestBody InvAuditRequest request) {
+        log.info("Nhận yêu cầu tạo InvStatistic: {}", request.getCode());
+        try {
+            return ResponseUtils.handlerSuccess(invAuditService.create(RequestContext.of(companyId, requester), request));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    /**
+     * Tạo mới InvStatistic
+     */
+    @PostMapping("/detail")
+    @ActionMapping(action = ApplicationPermission.CREATE)
+    public ResponseEntity<?> createDetail(
+            @RequestHeader(value = "cid", defaultValue = "0") Long companyId,
+            @RequestHeader("uid") String requester,
+            @RequestBody AuditDetailRequest request) {
+        try {
+            invAuditService.createAuditDetail(RequestContext.of(companyId, requester), request);
+            return ResponseUtils.handlerSuccess();
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    /**
+     * Cập nhật InvStatistic
+     */
+    @PutMapping("/{id}")
+    @ActionMapping(action = ApplicationPermission.UPDATE)
+    public ResponseEntity<?> update(
+            @RequestHeader(value = "cid", defaultValue = "0") Long companyId,
+            @RequestHeader("uid") String requester,
+            @PathVariable Long id,
+            @RequestBody InvAuditRequest request) {
+        log.info("Nhận yêu cầu cập nhật InvStatistic với id: {}", id);
+        try {
+            return ResponseUtils.handlerSuccess(invAuditService.update(RequestContext.of(companyId, requester), id, request));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    /**
+     * Lấy InvStatistic theo ID
+     */
+    @GetMapping("/{id}")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> findById(
+            @RequestHeader(value = "cid", defaultValue = "0") Long companyId,
+            @RequestHeader("uid") String requester,
+            @PathVariable Long id) {
+        log.info("Nhận yêu cầu lấy InvStatistic với id: {}", id);
+        try {
+            return ResponseUtils.handlerSuccess(invAuditService.findById(RequestContext.of(companyId, requester), id));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    /**
+     * Tìm kiếm InvStatistic với phân trang
+     */
+    @PostMapping("/search")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> search(
+            @RequestHeader(value = "cid", defaultValue = "0") Long companyId,
+            @RequestHeader("uid") String requester,
+            @RequestBody InvAuditSearch search,
+            Pageable pageable) {
+        log.info("Nhận yêu cầu tìm kiếm InvStatistic");
+        try {
+            Page<InvAuditResponse> response = invAuditService.search(RequestContext.of(companyId, requester), search, pageable);
+            return ResponseUtils.handlerSuccess(response);
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @GetMapping("/count-task")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> countTask(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(invAuditService.countTask(RequestContext.of(cid, uid)));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    /**
+     * Cập nhật số lượng kiểm kê cho một InvAuditDetail
+     */
+    @PutMapping("/detail/quantity")
+    @ActionMapping(action = ApplicationPermission.UPDATE)
+    public ResponseEntity<?> updateAuditQuantity(
+            @RequestHeader(value = "cid", defaultValue = "0") Long companyId,
+            @RequestHeader("uid") String requester,
+            @RequestBody List<AuditQuantityRequest> requests) {
+        try {
+            return ResponseUtils.handlerSuccess(invAuditService.updateAuditQuantity(
+                    RequestContext.of(companyId, requester), requests));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    /**
+     * Cập nhật số lượng kiểm kê cho một InvAuditDetail
+     */
+    @PostMapping("/detail/cancel")
+    @ActionMapping(action = ApplicationPermission.UPDATE)
+    public ResponseEntity<?> cancelAuditItem(
+            @RequestHeader(value = "cid", defaultValue = "0") Long companyId,
+            @RequestHeader("uid") String requester,
+            @RequestBody Map<String, Set<Long>> payload) {
+        try {
+            invAuditService.cancelAuditItem(RequestContext.of(companyId, requester), payload);
+            return ResponseUtils.handlerSuccess();
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+
+    /**
+     * Lấy danh sách InvAuditDetail theo auditId
+     */
+    @PostMapping("/details/{id}")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getBySearch(
+            @RequestHeader(value = "cid", defaultValue = "0") Long companyId,
+            @RequestHeader("uid") String requester,
+            @PathVariable("id") Long auditId,
+            @RequestBody InvAuditDetailSearch search,
+            Pageable pageable) {
+        log.info("Lấy danh sách InvAuditDetail cho auditId: {}", auditId);
+        try {
+            return ResponseUtils.handlerSuccess(invAuditService.getBySearch(
+                    RequestContext.of(companyId, requester),
+                    auditId, search, pageable));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PostMapping("/details/by-code/{auditCode}")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> search(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Path Variable Code") @PathVariable("auditCode") String auditCode,
+            @Parameter(description = "Payload Search") @RequestBody InvAuditDetailSearch search,
+            Pageable pageable) {
+        try {
+            return ResponseUtils.handlerSuccess(invAuditService.search(RequestContext.of(cid, uid), auditCode, search, pageable));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PostMapping("/details/{id}/list")
+    @ActionMapping(action = ApplicationPermission.VIEW)
+    public ResponseEntity<?> getByList(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Path Variable ID") @PathVariable("id") Long auditId,
+            @Parameter(description = "Payload Search") @RequestBody InvAuditDetailSearch search
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(invAuditService.getByList(RequestContext.of(cid, uid), auditId, search));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PutMapping("/start-request/{id}")
+    @ActionMapping(action = {Permission.CREATE, Permission.UPDATE, Permission.ADMIN})
+    ResponseEntity<?> startRequest(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Id of Locate") @RequestHeader(value = "Accept-Language", defaultValue = "vi") String locale,
+            @Parameter(description = "Path Variable ID") @PathVariable(value = "id") Long id
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(invAuditService.startRequest(RequestContext.of(cid, uid, locale), id));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PutMapping("/cancel-request")
+    @ActionMapping(action = {Permission.CANCEL, Permission.ADMIN})
+    ResponseEntity<?> cancelRequest(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Param Status") @RequestParam(value = "status", required = false) Integer status,
+            @Parameter(description = "Payload Request") @RequestBody WorkflowRequest request
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(invAuditService.cancelRequest(RequestContext.of(cid, uid), status, request));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PostMapping("/finish-request")
+    @ActionMapping(action = {Permission.UPDATE, Permission.ADMIN})
+    ResponseEntity<?> finishRequest(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Param Status") @RequestParam(value = "status") Integer status,
+            @Parameter(description = "Payload Request") @RequestBody WorkflowRequest request
+    ) {
+        try {
+            invAuditService.finishRequest(RequestContext.of(cid, uid), status, request);
+            return ResponseUtils.handlerSuccess();
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @PostMapping("/update-audit")
+    @ActionMapping(action = {Permission.UPDATE, Permission.ADMIN})
+    ResponseEntity<?> updateAudit(
+            @Parameter(description = "Id of Company") @RequestHeader(name = "cid", defaultValue = "0") Long cid,
+            @Parameter(description = "Id of User") @RequestHeader(name = "uid", defaultValue = "system") String uid,
+            @Parameter(description = "Param UpdateAudit") @RequestParam(value = "updateAudit", defaultValue = "true") boolean updateAudit,
+            @Parameter(description = "Payload Request") @RequestBody WorkflowRequest request
+    ) {
+        try {
+            invAuditService.updateAudit(RequestContext.of(cid, uid), updateAudit, request);
+            return ResponseUtils.handlerSuccess();
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+    @GetMapping("/count-pending")
+    @ActionMapping(action = Permission.VIEW)
+    ResponseEntity<?> countPending(
+            @Parameter(description = "Id of Company") @RequestHeader Long cid,
+            @Parameter(description = "Id of User") @RequestHeader String uid
+    ) {
+        try {
+            return ResponseUtils.handlerSuccess(invAuditService.countPending(RequestContext.of(cid, uid)));
+        } catch (Exception e) {
+            return ResponseUtils.handlerException(e);
+        }
+    }
+
+}

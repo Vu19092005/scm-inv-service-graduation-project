@@ -1,0 +1,497 @@
+package com.xdp.inv.service.report;
+
+import com.xdp.inv.dto.report.request.OpeningBalanceRequest;
+import com.xdp.inv.dto.report.request.PeriodTransactionRequest;
+import com.xdp.inv.dto.report.request.TransactionRequest;
+import com.xdp.inv.dto.request.*;
+import com.xdp.inv.dto.report.response.InventoryReportResponse;
+import com.xdp.inv.dto.report.filter.InventoryReportFilter;
+import com.xdp.inv.model.Category;
+import com.xdp.inv.model.Item;
+import com.xdp.inv.model.Site;
+import com.xdp.inv.model.Warehouse;
+import com.xdp.inv.repository.*;
+import com.xdp.md.sdk.dto.UnitInfo;
+import com.xdp.md.sdk.shared.UnitSharedService;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.cache.annotation.Cacheable;
+import org.springframework.stereotype.Service;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class InventoryReportService {
+
+    private final InvHeaderRepo invHeaderRepo;
+    private final ItemRepo itemRepo;
+    private final WarehouseRepo warehouseRepo;
+    private final SiteRepo siteRepo;
+    private final UnitSharedService unitSharedService;
+    private final CategoryRepo categoryRepo;
+
+    record ItemSiteWarehouseKey(Long itemId, Long siteId, Long warehouseId) {
+    }
+
+    record PeriodKey(Long itemId, Long siteId, Long warehouseId, String day) {
+    }
+
+    public List<InventoryReportResponse> report(Long companyId, InventoryReportFilter search) {
+        long startTime = System.currentTimeMillis();
+        log.info("Starting report generation for company: {}", companyId);
+
+        List<TransactionRequest> allTransactions = loadAllTransactions(companyId);
+//        log.info("Loaded {} transactions", allTransactionsT.size());
+//        // (Tuỳ chọn) Lọc theo một item để debug, có thể bỏ comment nếu cần
+//             List<TransactionRequest> allTransactions = allTransactionsT.parallelStream()
+//                     .filter(t -> t.getItemId().equals(614472738736640L))
+//                     .collect(Collectors.toList());
+//        System.out.printf( allTransactions + "");
+        if (search.getReportMonth() == null) {
+            search.setReportMonth(LocalDate.now().withDayOfYear(1));
+        }
+        LocalDateTime start = search.getReportMonth().atStartOfDay();
+
+        List<TransactionRequest> beforeStart = allTransactions.parallelStream()
+                .filter(t -> t.getTransDate() != null && t.getTransDate().isBefore(start))
+                .collect(Collectors.toList());
+        List<TransactionRequest> afterStart = allTransactions.parallelStream()
+                .filter(t -> t.getTransDate() != null && !t.getTransDate().isBefore(start))
+                .collect(Collectors.toList());
+
+        log.info("Before start: {}, After start: {}", beforeStart.size(), afterStart.size());
+
+        Map<ItemSiteWarehouseKey, OpeningBalanceRequest> openingMap = calculateOpeningBalance(beforeStart);
+        Map<PeriodKey, PeriodTransactionRequest> periodMap = calculatePeriodTransactions(afterStart);
+
+        Map<Long, String> siteNameMap = fetchSiteNameMap(companyId);
+        Map<Long, String> warehouseNameMap = fetchWarehouseNameMap(companyId);
+        Map<Long, ItemInfo> itemInfoMap = fetchItemInfoMap(companyId);
+
+        List<FullDataRequest> fullDataList = buildFullData(periodMap, openingMap,
+                itemInfoMap, siteNameMap, warehouseNameMap);
+
+        log.info("FullData size: {}", fullDataList.size());
+
+        Map<String, InventoryReportResponse> reportMap = unpivotAndGroup(fullDataList);
+
+        List<InventoryReportResponse> result = reportMap.values().stream()
+                .sorted(Comparator.comparing(InventoryReportResponse::getItemTypeTotalValue).reversed())
+                .collect(Collectors.toList());
+
+        log.info("Total report generation time: {} ms", System.currentTimeMillis() - startTime);
+        return result;
+    }
+
+    public List<TransactionRequest> loadAllTransactions(Long companyId) {
+
+        List<TransactionRequest> list = new ArrayList<>();
+
+        // Load data 1 lần duy nhất
+        var inbound = invHeaderRepo.loadInboundK(companyId);
+        var outboundAlert = invHeaderRepo.loadOutboundAlertK(companyId);
+        var otherOutbound = invHeaderRepo.loadOtherOutboundK(companyId);
+        var adjustment = invHeaderRepo.loadAdjustment(companyId);
+        var stockTakeAdjustment = invHeaderRepo.loadStockTakeAdjustment(companyId);
+        var transfer = invHeaderRepo.loadTransfer(companyId);
+        var lotSplit = invHeaderRepo.loadLotSplit(companyId);
+        var transferMerge = invHeaderRepo.loadTransferMerge(companyId);
+
+        // Debug size (không gọi lại DB)
+        System.out.println("size loadInbound: " + inbound.size());
+        System.out.println("size loadOutboundAlert: " + outboundAlert.size());
+        System.out.println("size loadOtherOutbound: " + otherOutbound.size());
+        System.out.println("size loadAdjustment: " + adjustment.size());
+        System.out.println("size loadStockTakeAdjustment: " + stockTakeAdjustment.size());
+        System.out.println("size loadTransfer: " + transfer.size());
+        System.out.println("size loadLotSplit: " + lotSplit.size());
+        System.out.println("size loadTransferMerge: " + transferMerge.size());
+
+        // Convert DTO tuần tự (an toàn cho JPA)
+        inbound.stream().map(TransactionRequest::convertDTO).forEach(list::add);
+        outboundAlert.stream().map(TransactionRequest::convertDTO).forEach(list::add);
+        otherOutbound.stream().map(TransactionRequest::convertDTO).forEach(list::add);
+        adjustment.stream().map(TransactionRequest::convertDTO).forEach(list::add);
+        stockTakeAdjustment.stream().map(TransactionRequest::convertDTO).forEach(list::add);
+        transfer.stream().map(TransactionRequest::convertDTO).forEach(list::add);
+        lotSplit.stream().map(TransactionRequest::convertDTO).forEach(list::add);
+        transferMerge.stream().map(TransactionRequest::convertDTO).forEach(list::add);
+        return new ArrayList<>(list.stream()
+                .collect(Collectors.toMap(
+                        t -> Arrays.asList(t.getTransactionCode(), t.getLotId(), t.getItemId(), t.getSiteId(), t.getWarehouseId()),
+                        Function.identity(),
+                        (existing, replacement) -> existing
+                ))
+                .values());
+    }
+
+    @Cacheable(value = "siteNames", key = "#companyId")
+    public Map<Long, String> fetchSiteNameMap(Long companyId) {
+        return siteRepo.findByCompanyId(companyId).stream()
+                .collect(Collectors.toMap(Site::getId, Site::getName));
+    }
+
+    @Cacheable(value = "warehouseNames", key = "#companyId")
+    public Map<Long, String> fetchWarehouseNameMap(Long companyId) {
+        return warehouseRepo.findByCompanyId(companyId).stream()
+                .collect(Collectors.toMap(Warehouse::getId, Warehouse::getName));
+    }
+
+    @Cacheable(value = "itemInfo", key = "#companyId")
+    public Map<Long, ItemInfo> fetchItemInfoMap(Long companyId) {
+        Map<String, String> categoryNameMap = categoryRepo.findByCompanyId(companyId).stream()
+                .collect(Collectors.toMap(
+                        c -> c.getId() + "_" + c.getType(),
+                        Category::getName
+                ));
+
+        Map<String, UnitInfo> unitMap;
+        try {
+            unitMap = unitSharedService
+                    .getAllUnitInfoByCompany(companyId, "all", 1)
+                    .stream()
+                    .collect(Collectors.toMap(
+                            UnitInfo::getCode,
+                            Function.identity(),
+                            (existing, replacement) -> existing
+                    ));
+        } catch (Exception e) {
+            log.error("Cannot load unit info for company {}", companyId, e);
+            unitMap = Collections.emptyMap();
+        }
+
+        List<Item> items = itemRepo.findByCompanyId(companyId);
+        Map<Long, ItemInfo> map = new HashMap<>(items.size());
+
+        for (Item item : items) {
+            String unitName = Optional.ofNullable(item.getUnit())
+                    .map(unitMap::get)
+                    .map(UnitInfo::getName)
+                    .orElse("");
+
+            String goodsGroupName = Optional.ofNullable(item.getGoodsGroupId())
+                    .map(id -> categoryNameMap.get(id + "_goods-group"))
+                    .orElse("");
+
+            String goodsTypeName = Optional.ofNullable(item.getGoodsTypeId())
+                    .map(id -> categoryNameMap.get(id + "_goods-type"))
+                    .orElse("");
+
+            map.put(item.getId(), new ItemInfo(
+                    item.getCode(),
+                    item.getName(),
+                    unitName,
+                    goodsGroupName,
+                    goodsTypeName
+            ));
+        }
+        return map;
+    }
+
+    public Map<ItemSiteWarehouseKey, OpeningBalanceRequest> calculateOpeningBalance(List<TransactionRequest> transactions) {
+        Map<ItemSiteWarehouseKey, OpeningBalanceRequest> map = new HashMap<>();
+        for (TransactionRequest t : transactions) {
+            var key = new ItemSiteWarehouseKey(t.getItemId(), t.getSiteId(), t.getWarehouseId());
+            OpeningBalanceRequest ob = map.computeIfAbsent(key,
+                    k -> OpeningBalanceRequest.builder()
+                            .itemId(k.itemId())
+                            .siteId(k.siteId())
+                            .warehouseId(k.warehouseId())
+                            .build());
+            addToOpeningBalance(ob, t);
+        }
+        return map;
+    }
+
+    private void addToOpeningBalance(OpeningBalanceRequest ob, TransactionRequest t) {
+        switch (t.getTransactionType()) {
+            case "Nhập hàng":
+                ob.setSlNhapDk(ob.getSlNhapDk().add(t.getQuantity()));
+                ob.setGtNhapDk(ob.getGtNhapDk().add(t.getAmount()));
+                break;
+            case "Xuất hàng":
+                ob.setSlXuatDk(ob.getSlXuatDk().add(t.getQuantity()));
+                ob.setGtXuatDk(ob.getGtXuatDk().add(t.getAmount()));
+                break;
+            case "Điều chỉnh tăng":
+                ob.setSlDcTangDk(ob.getSlDcTangDk().add(t.getQuantity()));
+                ob.setGtDcTangDk(ob.getGtDcTangDk().add(t.getAmount()));
+                break;
+            case "Điều chỉnh giảm":
+                ob.setSlDcGiamDk(ob.getSlDcGiamDk().add(t.getQuantity()));
+                ob.setGtDcGiamDk(ob.getGtDcGiamDk().add(t.getAmount()));
+                break;
+            case "Điều chuyển từ":
+                ob.setSlDcTuDk(ob.getSlDcTuDk().add(t.getQuantity()));
+                ob.setGtDcTuDk(ob.getGtDcTuDk().add(t.getAmount()));
+                break;
+            case "Điều chuyển đến":
+                ob.setSlDcDenDk(ob.getSlDcDenDk().add(t.getQuantity()));
+                ob.setGtDcDenDk(ob.getGtDcDenDk().add(t.getAmount()));
+                break;
+            case "Tách lô giảm":
+                ob.setSlTachGiamDk(ob.getSlTachGiamDk().add(t.getQuantity()));
+                ob.setGtTachGiamDk(ob.getGtTachGiamDk().add(t.getAmount()));
+                break;
+            case "Lô tách mới":
+                ob.setSlTachTangDk(ob.getSlTachTangDk().add(t.getQuantity()));
+                ob.setGtTachTangDk(ob.getGtTachTangDk().add(t.getAmount()));
+                break;
+            case "Gộp lô giảm":
+                ob.setSlGopGiamDk(ob.getSlGopGiamDk().add(t.getQuantity()));
+                ob.setGtGopGiamDk(ob.getGtGopGiamDk().add(t.getAmount()));
+                break;
+            case "Gộp lô tăng":
+                ob.setSlGopTangDk(ob.getSlGopTangDk().add(t.getQuantity()));
+                ob.setGtGopTangDk(ob.getGtGopTangDk().add(t.getAmount()));
+                break;
+            default:
+                log.warn("Unknown transaction type: {}", t.getTransactionType());
+        }
+    }
+
+    public Map<PeriodKey, PeriodTransactionRequest> calculatePeriodTransactions(List<TransactionRequest> transactions) {
+        DateTimeFormatter monthFormatter = DateTimeFormatter.ofPattern("yyyy-MM");
+        Map<PeriodKey, PeriodTransactionRequest> map = new HashMap<>();
+        for (TransactionRequest t : transactions) {
+            String month = t.getTransDate().format(monthFormatter);
+            // Dùng month làm key thay vì transDateTime
+            var key = new PeriodKey(t.getItemId(), t.getSiteId(), t.getWarehouseId(), month);
+            PeriodTransactionRequest pt = map.computeIfAbsent(key,
+                    k -> PeriodTransactionRequest.builder()
+                            .itemId(k.itemId())
+                            .siteId(k.siteId())
+                            .warehouseId(k.warehouseId())
+                            .period(month)
+                            .build());
+            addToPeriodTransaction(pt, t);
+        }
+        return map;
+    }
+
+    private void addToPeriodTransaction(PeriodTransactionRequest pt, TransactionRequest t) {
+        BigDecimal quantity = t.getQuantity() != null ? t.getQuantity() : BigDecimal.ZERO;
+        BigDecimal amount = t.getAmount() != null ? t.getAmount() : BigDecimal.ZERO;
+        switch (t.getTransactionType()) {
+            case "Nhập hàng":
+                pt.setSlNhapTk(pt.getSlNhapTk().add(quantity));
+                pt.setGtNhapTk(pt.getGtNhapTk().add(amount));
+                break;
+            case "Xuất hàng":
+                pt.setSlXuatTk(pt.getSlXuatTk().add(quantity));
+                pt.setGtXuatTk(pt.getGtXuatTk().add(amount));
+                break;
+            case "Điều chỉnh tăng":
+                pt.setSlDcTangTk(pt.getSlDcTangTk().add(quantity));
+                pt.setGtDcTangTk(pt.getGtDcTangTk().add(amount));
+                break;
+            case "Điều chỉnh giảm":
+                pt.setSlDcGiamTk(pt.getSlDcGiamTk().add(quantity));
+                pt.setGtDcGiamTk(pt.getGtDcGiamTk().add(amount));
+                break;
+            case "Điều chuyển từ":
+                pt.setSlDcTuTk(pt.getSlDcTuTk().add(quantity));
+                pt.setGtDcTuTk(pt.getGtDcTuTk().add(amount));
+                break;
+            case "Điều chuyển đến":
+                pt.setSlDcDenTk(pt.getSlDcDenTk().add(quantity));
+                pt.setGtDcDenTk(pt.getGtDcDenTk().add(amount));
+                break;
+            case "Tách lô giảm":
+                pt.setSlTachGiamTk(pt.getSlTachGiamTk().add(quantity));
+                pt.setGtTachGiamTk(pt.getGtTachGiamTk().add(amount));
+                break;
+            case "Lô tách mới":
+                pt.setSlTachTangTk(pt.getSlTachTangTk().add(quantity));
+                pt.setGtTachTangTk(pt.getGtTachTangTk().add(amount));
+                break;
+            case "Gộp lô giảm":
+                pt.setSlGopGiamTk(pt.getSlGopGiamTk().add(quantity));
+                pt.setGtGopGiamTk(pt.getGtGopGiamTk().add(amount));
+                break;
+            case "Gộp lô tăng":
+                pt.setSlGopTangTk(pt.getSlGopTangTk().add(quantity));
+                pt.setGtGopTangTk(pt.getGtGopTangTk().add(amount));
+                break;
+            default:
+                log.warn("Unknown transaction type: {}", t.getTransactionType());
+        }
+    }
+
+    private List<FullDataRequest> buildFullData(Map<PeriodKey, PeriodTransactionRequest> periodMap,
+                                                Map<ItemSiteWarehouseKey, OpeningBalanceRequest> openingMap,
+                                                Map<Long, ItemInfo> itemInfoMap,
+                                                Map<Long, String> siteNameMap,
+                                                Map<Long, String> warehouseNameMap) {
+        List<FullDataRequest> result = new ArrayList<>(periodMap.size());
+        for (Map.Entry<PeriodKey, PeriodTransactionRequest> entry : periodMap.entrySet()) {
+            PeriodKey key = entry.getKey();
+            PeriodTransactionRequest pt = entry.getValue();
+            var openingKey = new ItemSiteWarehouseKey(key.itemId(), key.siteId(), key.warehouseId());
+            OpeningBalanceRequest ob = openingMap.getOrDefault(openingKey,
+                    OpeningBalanceRequest.builder()
+                            .itemId(key.itemId())
+                            .siteId(key.siteId())
+                            .warehouseId(key.warehouseId())
+                            .build());
+
+            FullDataRequest fd = new FullDataRequest();
+            fd.setItemId(key.itemId());
+            fd.setSiteId(key.siteId());
+            fd.setWarehouseId(key.warehouseId());
+            fd.setPeriod(pt.getPeriod());
+
+            ItemInfo itemInfo = itemInfoMap.get(key.itemId());
+            if (itemInfo != null) {
+                fd.setItemCode(itemInfo.getCode());
+                fd.setItemName(itemInfo.getName());
+                fd.setUnitName(itemInfo.getUnitName());
+                fd.setItemGroup(itemInfo.getGoodsGroupName());
+                fd.setItemType(itemInfo.getGoodsTypeName());
+            } else {
+                fd.setItemCode("");
+                fd.setItemName("");
+                fd.setUnitName("");
+                fd.setItemGroup("");
+                fd.setItemType("");
+            }
+
+            fd.setSiteName(siteNameMap.getOrDefault(key.siteId(), ""));
+            fd.setWarehouseName(warehouseNameMap.getOrDefault(key.warehouseId(), ""));
+
+            // Opening balance
+            BigDecimal slTonDau = ob.getSlNhapDk().subtract(ob.getSlXuatDk())
+                    .add(ob.getSlDcTangDk()).subtract(ob.getSlDcGiamDk())
+                    .subtract(ob.getSlDcTuDk()).add(ob.getSlDcDenDk())
+                    .subtract(ob.getSlTachGiamDk()).add(ob.getSlTachTangDk())
+                    .subtract(ob.getSlGopGiamDk()).add(ob.getSlGopTangDk());
+            fd.setSlTonDau(slTonDau.abs());
+
+            BigDecimal gtTonDau = ob.getGtNhapDk().subtract(ob.getGtXuatDk())
+                    .add(ob.getGtDcTangDk()).subtract(ob.getGtDcGiamDk())
+                    .subtract(ob.getGtDcTuDk()).add(ob.getGtDcDenDk())
+                    .subtract(ob.getGtTachGiamDk()).add(ob.getGtTachTangDk())
+                    .subtract(ob.getGtGopGiamDk()).add(ob.getGtGopTangDk());
+            fd.setGtTonDau(gtTonDau.abs());
+
+            // Period inbound
+            BigDecimal SlNhapTK = pt.getSlNhapTk()
+                    .add(pt.getSlDcTangTk())
+                    .add(pt.getSlDcDenTk())
+                    .add(pt.getSlTachTangTk())
+                    .add(pt.getSlGopTangTk());
+
+            fd.setSlNhapTk(pt.getSlNhapTk()
+                    .add(pt.getSlDcTangTk())
+                    .add(pt.getSlDcDenTk())
+                    .add(pt.getSlTachTangTk())
+                    .add(pt.getSlGopTangTk())
+                    .abs());
+
+            BigDecimal GtNhapTK = pt.getGtNhapTk()
+                    .add(pt.getGtDcTangTk())
+                    .add(pt.getGtDcDenTk())
+                    .add(pt.getGtTachTangTk())
+                    .add(pt.getGtGopTangTk());
+
+            fd.setGtNhapTk(pt.getGtNhapTk()
+                    .add(pt.getGtDcTangTk())
+                    .add(pt.getGtDcDenTk())
+                    .add(pt.getGtTachTangTk())
+                    .add(pt.getGtGopTangTk())
+                    .abs());
+
+            // Period outbound
+            BigDecimal SlXuatTK = pt.getSlXuatTk()
+                    .add(pt.getSlDcGiamTk())
+                    .add(pt.getSlDcTuTk())
+                    .add(pt.getSlTachGiamTk())
+                    .add(pt.getSlGopGiamTk());
+
+            fd.setSlXuatTk(pt.getSlXuatTk()
+                    .add(pt.getSlDcGiamTk())
+                    .add(pt.getSlDcTuTk())
+                    .add(pt.getSlTachGiamTk())
+                    .add(pt.getSlGopGiamTk())
+                    .abs());
+
+            BigDecimal GtXuatTK = pt.getGtXuatTk()
+                    .add(pt.getGtDcGiamTk())
+                    .add(pt.getGtDcTuTk())
+                    .add(pt.getGtTachGiamTk())
+                    .add(pt.getGtGopGiamTk());
+
+            fd.setGtXuatTk(pt.getGtXuatTk()
+                    .add(pt.getGtDcGiamTk())
+                    .add(pt.getGtDcTuTk())
+                    .add(pt.getGtTachGiamTk())
+                    .add(pt.getGtGopGiamTk())
+                    .abs());
+
+            // Closing balance
+            fd.setSlTonCuoi(slTonDau.add(SlNhapTK).add(SlXuatTK));
+            fd.setGtTonCuoi(gtTonDau.add(GtNhapTK).add(GtXuatTK));
+
+
+            result.add(fd);
+        }
+        return result;
+    }
+
+    private Map<String, InventoryReportResponse> unpivotAndGroup(List<FullDataRequest> fullDataList) {
+        Map<String, InventoryReportResponse> reportMap = new HashMap<>();
+        for (FullDataRequest fd : fullDataList) {
+            addToReport(reportMap, fd, "1 - Tồn đầu kỳ", "A - Số lượng", fd.getSlTonDau());
+            addToReport(reportMap, fd, "1 - Tồn đầu kỳ", "B - Giá trị", fd.getGtTonDau());
+            addToReport(reportMap, fd, "2 - Nhập trong kỳ", "A - Số lượng", fd.getSlNhapTk());
+            addToReport(reportMap, fd, "2 - Nhập trong kỳ", "B - Giá trị", fd.getGtNhapTk());
+            addToReport(reportMap, fd, "2 - Xuất trong kỳ", "A - Số lượng", fd.getSlXuatTk());
+            addToReport(reportMap, fd, "2 - Xuất trong kỳ", "B - Giá trị", fd.getGtXuatTk());
+            addToReport(reportMap, fd, "3 - Tồn cuối kỳ", "A - Số lượng", fd.getSlTonCuoi());
+            addToReport(reportMap, fd, "3 - Tồn cuối kỳ", "B - Giá trị", fd.getGtTonCuoi());
+        }
+        return reportMap;
+    }
+
+    private void addToReport(Map<String, InventoryReportResponse> map, FullDataRequest fd,
+                             String loaiGd, String loaiSo, BigDecimal giaTri) {
+        // Thêm period vào key để nhóm theo tháng
+        String key = String.join("|",
+                loaiGd, loaiSo,
+                fd.getSiteName(),
+                fd.getWarehouseName(),
+                fd.getItemCode(),
+                fd.getItemName(),
+                fd.getItemGroup(),
+                fd.getItemType(),
+                fd.getUnitName(),
+                fd.getPeriod());   // Thêm period
+
+        InventoryReportResponse dto = map.get(key);
+        if (dto == null) {
+            dto = InventoryReportResponse.builder()
+                    .transactionType(loaiGd)
+                    .numberType(loaiSo)
+                    .siteName(fd.getSiteName())
+                    .warehouseName(fd.getWarehouseName())
+                    .itemCode(fd.getItemCode())
+                    .itemName(fd.getItemName())
+                    .itemGroup(fd.getItemGroup())
+                    .itemType(fd.getItemType())
+                    .unitName(fd.getUnitName())
+                    .period(fd.getPeriod())   // Set period
+                    .itemTypeTotalValue(BigDecimal.ZERO)
+                    .build();
+            map.put(key, dto);
+        }
+        dto.setItemTypeTotalValue(dto.getItemTypeTotalValue().add(giaTri));
+    }
+}

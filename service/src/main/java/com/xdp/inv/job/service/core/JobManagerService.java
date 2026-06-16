@@ -1,0 +1,91 @@
+package com.xdp.inv.job.service.core;
+
+import com.xdp.inv.config.ScmProperties;
+import com.xdp.inv.job.core.ApplicationJob;
+import com.xdp.inv.job.core.JobUtils;
+import lombok.AccessLevel;
+import lombok.RequiredArgsConstructor;
+import lombok.experimental.FieldDefaults;
+import org.apache.commons.lang3.ObjectUtils;
+import org.springframework.stereotype.Service;
+
+import java.util.List;
+
+@Service
+@RequiredArgsConstructor
+@FieldDefaults(level = AccessLevel.PRIVATE, makeFinal = true)
+public class JobManagerService {
+
+    List<ApplicationJob> jobs;
+
+    ScmProperties properties;
+
+    JobLockService lockService;
+
+    public void run(String jobCode, boolean manual, Long cid, String uid) {
+        ApplicationJob job = findJob(jobCode);
+
+        ScmProperties.JobConfig config = properties.getJob(jobCode);
+
+        validateConfig(jobCode, config);
+
+        if (manual) {
+            validateManualCompany(config, cid);
+        }
+
+        String lockKey = buildLockKey(jobCode, manual, cid);
+
+        lockService.runWithLock(
+                lockKey,
+                safeLong(config.getLock().getWaitTimeSeconds(), 0L),
+                safeLong(config.getLock().getLeaseTimeSeconds(), 1800L),
+                safeInteger(config.getLock().getRetryAttempts(), 1),
+                safeLong(config.getLock().getRetryDelayMs(), 2000L),
+                () -> job.execute(manual, cid, uid)
+        );
+    }
+
+    private ApplicationJob findJob(String jobCode) {
+        return jobs.stream()
+                .filter(job -> job.jobCode().equalsIgnoreCase(jobCode))
+                .findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("Job bean not found: " + jobCode));
+    }
+
+    private void validateConfig(String jobCode, ScmProperties.JobConfig config) {
+        if (ObjectUtils.isEmpty(config)) {
+            throw new IllegalArgumentException("Job config not found: " + jobCode);
+        }
+        if (!config.enabledValue()) {
+            throw new IllegalStateException("Job disabled: " + jobCode);
+        }
+        if (config.getLock() == null) {
+            throw new IllegalStateException("Job lock config not found: " + jobCode);
+        }
+    }
+
+    private void validateManualCompany(ScmProperties.JobConfig config, Long cid) {
+        if (cid == null || cid <= 0) {
+            throw new IllegalArgumentException("Invalid cid");
+        }
+        if (!config.isUseCompany(cid)) {
+            throw new IllegalArgumentException("Company is not allowed for this job");
+        }
+    }
+
+    private String buildLockKey(String jobCode, boolean manual, Long cid) {
+        if (manual) {
+            return JobUtils.lockKey(jobCode) + ":manual:" + cid;
+        }
+        return JobUtils.lockKey(jobCode);
+    }
+
+    private Long safeLong(Long value, Long defaultValue) {
+        return value == null ? defaultValue : value;
+    }
+
+    private Integer safeInteger(Integer value, Integer defaultValue) {
+        return value == null ? defaultValue : value;
+    }
+
+}

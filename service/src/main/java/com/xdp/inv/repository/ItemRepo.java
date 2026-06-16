@@ -1,0 +1,557 @@
+package com.xdp.inv.repository;
+
+import com.xdp.inv.dto.response.ItemStatisticResponse;
+import com.xdp.inv.dto.response.ItemWarehouseSuggestResponse;
+import com.xdp.inv.model.Item;
+import com.xdp.lib.repo.BaseRepo;
+import com.xdp.scm_inv.sdk.dto.ItemDTO;
+import com.xdp.scm_inv.sdk.dto.response.ItemSuggestResponse;
+import jakarta.persistence.QueryHint;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.jpa.repository.QueryHints;
+import org.springframework.data.repository.query.Param;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Stream;
+
+@Repository
+public interface ItemRepo extends BaseRepo<Item, Long> {
+
+    Optional<Item> findByCompanyIdAndCode(Long cid, String code);
+
+    @Query("SELECT i " +
+            "  FROM Item i where i.companyId= :companyId and i.id = :id")
+    Optional<Item> findByCompanyIdAndId(@Param("companyId") Long cid,
+                                        @Param("id") Long id);
+
+    @Query("SELECT i FROM Item i where i.companyId= :companyId and (i.id IN :ids) ")
+    Stream<Item> findByCompanyIdAndIds(@Param("companyId") Long cid,
+                                       @Param("ids") Set<Long> ids);
+
+    @Query("SELECT i.id as id, i.code as code, i.name as name, i.unit as unit FROM Item i where i.companyId= :companyId  and i.status = 1 and i.id in :ids")
+    Stream<ItemSuggestResponse> getIdActiveByIds(@Param("companyId") Long cid, @Param("ids") Set<Long> ids);
+
+    @Query("SELECT i FROM Item i where i.companyId= :companyId and i.code in :codes")
+    Stream<Item> findItemByCodes(@Param("companyId") Long cid,
+                                 @Param("codes") Set<String> codes);
+
+    @Query("""
+                SELECT it
+                FROM Item it
+                WHERE it.companyId = :cid
+                AND it.goodsTypeId = :goodsTypeId
+            """)
+    Stream<Item> findItemByGoodsTypeId(@Param("cid") Long cid,
+                                       @Param("goodsTypeId") Long goodsTypeId);
+
+    @Query("""
+                SELECT it
+                FROM Item it
+                WHERE it.companyId = :cid
+                AND it.goodsGroupId = :goodsGroupId
+            """)
+    Stream<Item> findItemByGoodsGroupId(@Param("cid") Long cid,
+                                        @Param("goodsGroupId") Long goodsGroupId);
+
+    @Query("""
+                SELECT MAX(it.modifiedDate)
+                FROM Item it
+                WHERE it.companyId = :cid
+            """)
+    Instant getMaxLastModifiedDate(@Param("cid") Long cid);
+
+    @Query("""
+            SELECT
+                i.id as id,
+                i.code as code,
+                i.name as name,
+                wh.unit as unit,
+                i.pricingMethod as pricingMethod,
+                i.companyId as companyId,wh.warehouseId as warehouseId,
+                SUM(wh.available) as available
+            FROM Item i
+                INNER JOIN ItemWarehouse wh ON i.id = wh.itemId 
+            WHERE i.companyId = :companyId and i.status =1 and i.id= :itemId AND (-1 = :warehouseId OR wh.warehouseId = :warehouseId)
+              AND (LOWER(CONCAT(COALESCE(i.code, ''), COALESCE(i.name, ''))) LIKE CONCAT('%', LOWER(:keyword), '%') OR :keyword = '#')
+            GROUP BY i.id, i.code, i.name, wh.unit, i.pricingMethod,i.companyId,wh.warehouseId
+            ORDER BY i.name DESC
+            """)
+    Page<ItemStatisticResponse> getItemStatistic(@Param("companyId") Long cid,
+                                                 @Param("warehouseId") Long warehouseId,
+                                                 @Param("itemId") Long itemId,
+                                                 @Param("keyword") String keyword, Pageable pageable);
+
+
+    @Query("""
+            SELECT
+                i.id as id,
+                i.pricingMethod as pricingMethod,
+                i.code as code,
+                i.name as name,
+                i.unit as unit,
+                c.accountId as accountId,
+                c.revenueAccount as revenueAccount,
+                c.cogsAccount as cogsAccount
+                        
+            FROM Item i
+                INNER JOIN ItemWarehouse wh ON i.id = wh.itemId 
+                inner join Category  c on c.id=i.goodsGroupId
+            WHERE i.companyId = :companyId and i.status =1 AND (-1 = :warehouseId OR wh.warehouseId = :warehouseId)
+              AND (LOWER(CONCAT(COALESCE(i.code, ''), COALESCE(i.name, ''))) LIKE CONCAT('%', LOWER(:keyword), '%') OR :keyword = '#')
+            GROUP BY i.id, i.code, i.name, i.pricingMethod,i.companyId,wh.warehouseId
+            ORDER BY i.name DESC
+            """)
+    Page<ItemSuggestResponse> searchItemWarehouse(@Param("companyId") Long cid,
+                                                  @Param("warehouseId") Long warehouseId,
+                                                  @Param("keyword") String keyword, Pageable pageable);
+
+    @Query("""
+            SELECT
+                i.id as id,
+                i.pricingMethod as pricingMethod,
+                i.code as code,
+                i.name as name,
+                i.unit as unit
+            FROM Item i
+                INNER JOIN ItemWarehouse wh ON i.id = wh.itemId
+            WHERE i.companyId = :companyId and i.status =1 AND (-1 = :warehouseId OR wh.warehouseId = :warehouseId)
+              AND (LOWER(CONCAT(COALESCE(i.code, ''), COALESCE(i.name, ''))) LIKE CONCAT('%', LOWER(:keyword), '%') OR :keyword = '#')
+            GROUP BY i.id, i.code, i.name, i.pricingMethod,i.companyId,wh.warehouseId
+            ORDER BY i.name DESC
+            """)
+    List<ItemSuggestResponse> searchItemWarehouseNoPage(@Param("companyId") Long cid,
+                                                        @Param("warehouseId") Long warehouseId,
+                                                        @Param("keyword") String keyword);
+
+
+    @Query("""
+                SELECT NEW com.xdp.scm_inv.sdk.dto.ItemDTO(
+                    it.id, it.code, it.sku, it.name, it.description, it.unit, it.goodsTypeId,
+                    it.goodsOriginId, it.goodsGroupId, gg.code, it.goodsPropertyId, gt.itemType,
+                    it.pricingMethod, it.standardCost,
+                    it.leadTime, it.safetyStock, it.stock, it.shelfLife, it.minOnHand, it.maxOnHand,
+                    gg.accountId, gg.revenueAccount, gg.cogsAccount,
+                    it.companyId, it.createDate, it.createBy, it.modifiedDate,
+                    it.updateBy, it.version, it.status
+                )
+                FROM Item it
+                INNER JOIN Category gg ON gg.id = it.goodsGroupId
+                INNER JOIN Category gt ON gt.id = it.goodsTypeId
+                WHERE it.companyId = :companyId
+                  AND (
+                        LOWER(CONCAT(
+                            COALESCE(it.code, ''),
+                            COALESCE(it.name, '')
+                        )) LIKE CONCAT('%', LOWER(:keyword), '%')
+                        OR :keyword = '#'
+                      )
+                  AND (-1 IN :goodsTypeIds OR it.goodsTypeId IN :goodsTypeIds)
+                  AND (-1 IN :goodsGroupIds OR it.goodsGroupId IN :goodsGroupIds)
+                  AND (-1 IN :goodsOriginIds OR it.goodsOriginId IN :goodsOriginIds)
+                  AND (-1 IN :goodsPropertyIds OR it.goodsPropertyId IN :goodsPropertyIds)
+                  AND ('#' IN :pricingMethods OR it.pricingMethod IN :pricingMethods)
+                  AND ('#' IN :units OR it.unit IN :units)
+                  AND ('#' IN :accountIds OR it.accountId IN :accountIds)
+                  AND (-1 = :status OR it.status = :status)
+                ORDER BY it.createDate, it.code DESC
+            """)
+    Page<ItemDTO> findSearch(
+            @Param("companyId") Long companyId,
+            @Param("keyword") String keyword,
+            @Param("goodsTypeIds") Set<Long> goodsTypeIds,
+            @Param("goodsGroupIds") Set<Long> goodsGroupIds,
+            @Param("goodsOriginIds") Set<Long> goodsOriginIds,
+            @Param("goodsPropertyIds") Set<Long> goodsPropertyIds,
+            @Param("pricingMethods") Set<String> pricingMethods,
+            @Param("units") Set<String> units,
+            @Param("accountIds") Set<String> accountIds,
+            @Param("status") Integer status,
+            Pageable pageable
+    );
+
+    @Query("""
+            SELECT DISTINCT NEW com.xdp.scm_inv.sdk.dto.ItemDTO(
+                it.id, it.code, it.sku, it.name, it.description, it.unit, it.goodsTypeId,
+                it.goodsOriginId, it.goodsGroupId, gg.code, it.goodsPropertyId, gt.itemType,
+                it.pricingMethod, it.standardCost, it.leadTime, it.safetyStock, it.stock, it.shelfLife, it.minOnHand,
+                it.maxOnHand, gg.accountId, gg.revenueAccount, gg.cogsAccount,
+                it.grossWeight, it.weightUnit, it.size, it.oldMaterialNumber,
+                it.companyId, it.createDate, it.createBy, it.modifiedDate,
+                it.updateBy, it.version, it.status
+            )
+            FROM Item it
+            INNER JOIN Category gg ON gg.id = it.goodsGroupId
+            INNER JOIN Category gt ON gt.id = it.goodsTypeId
+            WHERE it.companyId = :companyId
+              AND (it.id IN :ids)
+              AND (it.status = 1)
+            ORDER BY it.createDate DESC
+            """)
+    Stream<ItemDTO> getItemDTOByIds(
+            @Param("companyId") Long companyId,
+            @Param("ids") Set<Long> ids
+    );
+
+    @Query("""
+            SELECT DISTINCT NEW com.xdp.scm_inv.sdk.dto.ItemDTO(
+                it.id, it.code, it.sku, it.name, it.description, it.unit, it.goodsTypeId,
+                it.goodsOriginId, it.goodsGroupId, gg.code, it.goodsPropertyId, gt.itemType,
+                it.pricingMethod, it.standardCost,
+                it.leadTime, it.safetyStock, it.stock, it.shelfLife, it.minOnHand, it.maxOnHand,
+                gg.accountId, gg.revenueAccount, gg.cogsAccount,
+                it.companyId, it.createDate, it.createBy, it.modifiedDate,
+                it.updateBy, it.version, it.status
+            )
+            FROM Item it
+            INNER JOIN Category gg ON gg.id = it.goodsGroupId
+            INNER JOIN Category gt ON gt.id = it.goodsTypeId
+            WHERE it.companyId = :companyId
+              AND (it.code IN :codes)
+              AND (it.status = 1)
+            ORDER BY it.createDate DESC
+            """)
+    Stream<ItemDTO> getItemDTOByCodes(
+            @Param("companyId") Long companyId,
+            @Param("codes") Set<String> codes
+    );
+
+    @Query(value = """
+            SELECT
+                i.id        AS id,
+                i.code      AS code,
+                i.name      AS name,
+                i.unit      AS unit,
+
+                jsonb_agg(
+                    jsonb_build_object(
+                        'unit', u.unit_key,
+                        'rate', u.rate
+                    )
+                    ORDER BY u.priority
+                )::text AS stockUnits
+
+            FROM {h-schema}item i
+
+            LEFT JOIN LATERAL (
+
+                SELECT DISTINCT ON (unit_key)
+                    unit_key,
+                    rate,
+                    priority
+                FROM (
+                    SELECT
+                        i.unit AS unit_key,
+                        1      AS rate,
+                        1      AS priority
+
+                    UNION ALL
+                    SELECT
+                        e.from_unit AS unit_key,
+                        e.rate,
+                        2 AS priority
+                    FROM {h-schema}item_exchange e
+                    WHERE
+                        e.item_id = i.id
+                        AND e.company_id = i.company_id
+
+                ) x
+                ORDER BY unit_key, priority
+
+            ) u ON TRUE
+
+            WHERE
+                i.company_id = :cid
+                AND i.status = 1
+                AND (-1 IN (:itemIds) OR i.id IN (:itemIds))
+
+            GROUP BY
+                i.id, i.code, i.name, i.unit
+
+            ORDER BY i.code DESC;
+                    """,
+            nativeQuery = true)
+    Stream<ItemSuggestResponse> getItemWithInfoExchanges(
+            @Param("cid") Long cid,
+            @Param("itemIds") Set<Long> itemIds
+    );
+
+    @Query(value = """
+            SELECT
+                i.id                         AS id,
+                i.pricing_method             AS pricingMethod,
+                c.account_id                 AS accountId,
+                c.cogs_account               AS cogsAccount,
+                c.revenue_account            AS revenueAccount,
+                i.code                       AS code,
+                i.name                       AS name,
+                i.unit                       AS unit,
+                ct.item_type                 AS itemType,
+                ARRAY(
+                    SELECT DISTINCT u
+                    FROM unnest(
+                             COALESCE(
+                                 ARRAY_AGG(e.from_unit) FILTER (WHERE e.from_unit IS NOT NULL),
+                                 ARRAY[]::varchar[]
+                             )
+                             || ARRAY[i.unit]
+                        ) AS t(u)
+                )                            AS exchanges
+            FROM {h-schema}item i
+            INNER JOIN {h-schema}category c ON c.id = i.goods_group_id
+            INNER JOIN {h-schema}category ct ON ct.id = i.goods_type_id
+            LEFT JOIN {h-schema}item_exchange e ON e.company_id = i.company_id AND e.item_id = i.id
+            WHERE i.company_id = :companyId
+              AND (
+                    LOWER(CONCAT(COALESCE(i.code, ''), COALESCE(i.name, '')))
+                        LIKE CONCAT('%', LOWER(:keyword), '%')
+                    OR :keyword = '#'
+                  )
+              AND i.status = 1
+              AND (ct.item_type IN :itemTypes OR '#' IN :itemTypes)
+              AND (ct.item_type NOT IN :ignoreItemTypes OR '#' IN :ignoreItemTypes)
+            GROUP BY i.id, i.pricing_method, c.account_id, c.cogs_account ,c.revenue_account , i.code, i.name, i.unit, ct.item_type
+            ORDER BY i.code DESC
+            """,
+            countQuery = """
+                    SELECT COUNT(*)
+                    FROM {h-schema}item i
+                    INNER JOIN {h-schema}category c ON c.id = i.goods_group_id
+                    INNER JOIN {h-schema}category ct ON ct.id = i.goods_type_id
+                    WHERE i.company_id = :companyId
+                        AND (
+                            LOWER(CONCAT(COALESCE(i.code, ''), COALESCE(i.name, '')))
+                                LIKE CONCAT('%', LOWER(:keyword), '%')
+                            OR :keyword = '#'
+                        )
+                        AND i.status = 1
+                        AND (ct.item_type IN :itemTypes OR '#' IN :itemTypes)
+                        AND (ct.item_type NOT IN :ignoreItemTypes OR '#' IN :ignoreItemTypes)
+                    """,
+            nativeQuery = true)
+    Page<ItemSuggestResponse> getSuggest(
+            @Param("companyId") Long companyId,
+            @Param("keyword") String keyword,
+            @Param("itemTypes") Set<String> itemTypes,
+            @Param("ignoreItemTypes") Set<String> ignoreItemTypes,
+            Pageable pageable
+    );
+
+    @Query(value = """
+            SELECT i.id AS id,
+               i.pricing_method                                        AS pricingMethod,
+               c.account_id                                            AS accountId,
+               c.revenue_account                                       AS revenueAccount,
+               c.cogs_account                                          AS cogsAccount,
+               i.code                                                  AS code,
+               i.name                                                  AS name,
+               i.unit                                                  AS unit,
+               ct.item_type                                            AS itemType,
+               i.max_on_hand                                           AS maxOnHand,
+               i.min_on_hand                                           AS minOnHand,
+               ARRAY(SELECT DISTINCT u FROM unnest(COALESCE(ARRAY_AGG(e.from_unit) FILTER (WHERE e.from_unit IS NOT NULL),ARRAY []::varchar[])|| ARRAY [i.unit]) AS t(u)) AS exchanges,
+               warehouse.site as site, 
+               COALESCE(warehouse.warehouse_availability, '{}'::jsonb) AS warehouses,
+               COALESCE(location.location_availability, '{}'::jsonb) AS locations
+            FROM {h-schema}item_warehouse wh
+                INNER JOIN {h-schema}item  i ON wh.company_id = i.company_id 
+                    AND wh.item_id = i.id
+                    AND i.status = 1
+                    AND wh.available > 0
+                LEFT JOIN {h-schema}category c ON c.id = i.goods_group_id
+                LEFT JOIN {h-schema}category ct ON ct.id = i.goods_type_id
+                LEFT JOIN LATERAL (
+                    SELECT
+                        SUM(t.available) AS site,
+                        jsonb_object_agg(t.location_id, t.available) AS location_availability
+                    FROM (
+                        SELECT
+                            iw.location_id,
+                            SUM(iw.available) AS available
+                        FROM {h-schema}item_warehouse iw
+                        WHERE iw.item_id = i.id
+                          AND iw.available > 0
+                          AND iw.location_id IS NOT NULL
+                        GROUP BY iw.location_id
+                    ) t
+                ) AS location ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT
+                        SUM(t.available) AS site,
+                        jsonb_object_agg(t.warehouse_id, t.available) AS warehouse_availability
+                    FROM (
+                        SELECT
+                            iw.warehouse_id,
+                            SUM(iw.available) AS available
+                        FROM {h-schema}item_warehouse iw
+                        WHERE iw.item_id = i.id
+                          AND iw.available > 0
+                        GROUP BY iw.warehouse_id
+                    ) t
+                ) AS warehouse ON TRUE
+                LEFT JOIN {h-schema}item_exchange e ON e.company_id = i.company_id AND e.item_id = i.id
+            WHERE wh.company_id = :cid
+                AND i.status = 1
+                AND site_id= :siteId
+                AND (:keyword = '#' OR LOWER(CONCAT(COALESCE(i.code, ''), COALESCE(i.name, ''))) LIKE CONCAT('%', LOWER(:keyword), '%'))
+                AND (-1 IN :itemIds OR i.id IN :itemIds)
+            GROUP BY    i.id, i.max_on_hand, i.min_on_hand, i.pricing_method, c.account_id, 
+                        c.revenue_account, c.cogs_account, i.code, i.name, i.unit, ct.item_type, 
+                        warehouse.site, warehouse.warehouse_availability, location.location_availability
+            ORDER BY i.code DESC
+            """,
+            countQuery = """
+                    SELECT COUNT(*)
+                    FROM {h-schema}item_warehouse wh 
+                        INNER JOIN {h-schema}item i ON wh.company_id = i.company_id AND wh.item_id = i.id AND i.status = 1
+                    WHERE wh.company_id = :cid 
+                        AND i.status = 1
+                        AND wh.available > 0
+                        AND wh.site_id = :siteId 
+                        AND (
+                            LOWER(CONCAT(COALESCE(i.code, ''), COALESCE(i.name, ''))) LIKE CONCAT('%', LOWER(:keyword), '%')
+                            OR :keyword = '#' 
+                        )
+                        AND (-1 IN :itemIds OR i.id IN :itemIds)
+                    """, nativeQuery = true)
+    Page<ItemWarehouseSuggestResponse> getItemSiteSuggest(
+            @Param("cid") Long cid,
+            @Param("siteId") Long siteId,
+            @Param("itemIds") Set<Long> itemIds,
+            @Param("keyword") String keyword,
+            Pageable pageable
+    );
+
+    @Query(value = """
+            SELECT 
+                i.id                         AS id,
+                i.pricing_method             AS pricingMethod,
+                c.account_id                 AS accountId,
+                c.revenue_account            AS revenueAccount,
+                c.cogs_account               AS cogsAccount,
+                i.code                       AS code,
+                i.name                       AS name,
+                i.unit                       AS unit,
+                ct.item_type                 AS itemType,
+                c.code                       AS goodsGroupCode,
+                ARRAY(
+                    SELECT DISTINCT u
+                    FROM unnest(
+                             COALESCE(
+                                 ARRAY_AGG(e.from_unit) FILTER (WHERE e.from_unit IS NOT NULL),
+                                 ARRAY[]::varchar[]
+                             )
+                             || ARRAY[i.unit]
+                        ) AS t(u)
+                )                            AS exchanges
+            FROM {h-schema}item i
+            LEFT JOIN {h-schema}item_exchange e ON e.company_id = i.company_id 
+                AND e.item_id = i.id
+            LEFT JOIN {h-schema}category c on c.id = i.goods_group_id
+            LEFT JOIN {h-schema}category ct ON ct.id = i.goods_type_id
+            WHERE i.company_id = :companyId
+              AND (
+                    LOWER(CONCAT(COALESCE(i.code, ''), COALESCE(i.name, ''))) 
+                        LIKE CONCAT('%', LOWER(:keyword), '%')
+                    OR :keyword = '#'
+                  )
+              AND i.status = 1
+            GROUP BY i.id, i.pricing_method, c.account_id, c.cogs_account, c.revenue_account, i.code, i.name, i.unit, ct.item_type, c.code
+            ORDER BY i.code DESC
+            """, nativeQuery = true)
+    Stream<ItemSuggestResponse> getAll(
+            @Param("companyId") Long companyId,
+            @Param("keyword") String keyword
+    );
+
+    @Query(value = "select new com.xdp.scm_inv.sdk.dto.ItemDTO(i.id,i.code,i.name,c.code) " +
+            "from Item i " +
+            "LEFT JOIN Category c on i.goodsGroupId = c.id " +
+            "where i.companyId = :cid")
+    List<ItemDTO> getListBaseItem(@Param("cid") Long cid);
+
+    @Transactional(readOnly = true)
+    @QueryHints(value = @QueryHint(name = org.hibernate.jpa.QueryHints.HINT_FETCH_SIZE, value = "1000"))
+    @Query(value = """
+            SELECT 
+                i.id                         AS couchId,
+                i.id                         AS id,
+                i.pricing_method             AS pricingMethod,
+                c.account_id                 AS accountId,
+                c.revenue_account            AS revenueAccount,
+                c.cogs_account               AS cogsAccount,
+                i.code                       AS code,
+                i.name                       AS name,
+                i.unit                       AS unit,
+                ct.item_type                 AS itemType,
+                c.code                       AS goodsGroupCode,
+                i.status                     AS status,
+                ARRAY(
+                    SELECT DISTINCT u
+                    FROM unnest(
+                             COALESCE(
+                                 ARRAY_AGG(e.from_unit) FILTER (WHERE e.from_unit IS NOT NULL),
+                                 ARRAY[]::varchar[]
+                             )
+                             || ARRAY[i.unit]
+                        ) AS t(u)
+                )                            AS exchanges
+            FROM {h-schema}item i
+            LEFT JOIN {h-schema}item_exchange e ON e.company_id = i.company_id 
+                AND e.item_id = i.id
+            LEFT JOIN {h-schema}category c on c.id = i.goods_group_id
+            LEFT JOIN {h-schema}category ct ON ct.id = i.goods_type_id
+            WHERE i.company_id = :cid
+            GROUP BY i.id, i.pricing_method, c.account_id, c.cogs_account, c.revenue_account, i.code,i.status, i.name, i.unit, ct.item_type, c.code
+            ORDER BY i.code DESC
+            """, nativeQuery = true)
+    Stream<ItemSuggestResponse> streamAllByCompanyIdForSyncCouchDB(@Param("cid") Long cid);
+
+    @Query(value = """
+            SELECT 
+                i.id                         AS couchId,
+                i.id                         AS id,
+                i.pricing_method             AS pricingMethod,
+                c.account_id                 AS accountId,
+                c.revenue_account            AS revenueAccount,
+                c.cogs_account               AS cogsAccount,
+                i.code                       AS code,
+                i.name                       AS name,
+                i.unit                       AS unit,
+                ct.item_type                 AS itemType,
+                c.code                       AS goodsGroupCode,
+                i.status                     AS status,
+                ARRAY(
+                    SELECT DISTINCT u
+                    FROM unnest(
+                             COALESCE(
+                                 ARRAY_AGG(e.from_unit) FILTER (WHERE e.from_unit IS NOT NULL),
+                                 ARRAY[]::varchar[]
+                             )
+                             || ARRAY[i.unit]
+                        ) AS t(u)
+                )                            AS exchanges
+            FROM {h-schema}item i
+            LEFT JOIN {h-schema}item_exchange e ON e.company_id = i.company_id 
+                AND e.item_id = i.id
+            LEFT JOIN {h-schema}category c on c.id = i.goods_group_id
+            LEFT JOIN {h-schema}category ct ON ct.id = i.goods_type_id
+            WHERE i.id = :id
+            GROUP BY i.id, i.pricing_method, c.account_id, c.cogs_account, c.revenue_account, i.code,i.status, i.name, i.unit, ct.item_type, c.code
+            """, nativeQuery = true)
+    Optional<ItemSuggestResponse> getByIdForSyncCouchDB(@Param("id") Long id);
+
+    Long id(Long id);
+
+    List<Item> findAllByIdInAndCompanyId(Set<Long> ids, Long companyId);
+
+    List<Item> findAllByCompanyIdAndIdIn(Long companyId, Set<Long> ids);
+
+    List<Item> findByCompanyId(Long companyId);
+}
